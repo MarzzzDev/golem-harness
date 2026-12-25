@@ -5583,7 +5583,7 @@ app.get('/dig_stair', async (req, res) => {
         for (const p of [...launch, feet, head, above, new Vec3(nx + dx, ny, nz + dz), new Vec3(nx + dx, ny + 1, nz + dz)]) {
           const hb = bot.blockAt(p)
           if (isHazard(hb)) { stop = `${hb.name} ahead — stopping short`; break }
-          if (fally(hb)) { stop = `${hb.name} overhead — stopping (would bury me)`; break }
+          if (fally(hb) && launch.some(l => l.equals(p))) { stop = `${hb.name} overhead — stopping (would bury me)`; break }
         }
         if (stop) break
         await equipPick()
@@ -5596,6 +5596,13 @@ app.get('/dig_stair', async (req, res) => {
           if (bb.name === 'bedrock') { stop = 'hit bedrock'; break }
           await equipPick(bb)
           try { await bot.dig(bb); dug++ } catch (e) { stop = 'dig failed: ' + e.message.slice(0, 26); break }
+        }
+        for (let rain = 0; rain < 24 && !stop; rain++) {
+          await bot.waitForTicks(8)
+          const fallen = [above, head, feet].map(p => bot.blockAt(p)).find(fally)
+          if (!fallen) break
+          await equipPick(fallen)
+          try { await bot.dig(fallen); dug++ } catch (e) { stop = 'dig failed: ' + e.message.slice(0, 26) }
         }
         if (stop) break
         const tb = bot.blockAt(tread)                                      // need a tread to stand on
