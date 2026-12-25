@@ -636,7 +636,7 @@ const jobs = (() => {
   function stop(id) { const j = registry.get(id); if (j && j.status === 'running') { j.cancelled = true; safeStop(); return true } return false }
   function get(id) { return registry.get(id) || null }
   function list() {
-    return Array.from(registry.values()).map(j => ({ id: j.id, name: j.name, status: j.status, note: j.note, cancelled: j.cancelled }))
+    return Array.from(registry.values()).map(j => ({ id: j.id, name: j.name, status: j.status, note: j.error || (j.result && (j.result.stopped || j.result.reason)) || j.note, cancelled: j.cancelled }))
   }
   const busy = () => [...registry.values()].some(j => j.status === 'running')
   return { start, get, list, stop, stopAll, busy }
@@ -5529,9 +5529,14 @@ app.get('/dig_tunnel', async (req, res) => {
           const b = bot.blockAt(p)
           if (!b || b.name === 'air') continue
           if (b.name === 'bedrock') { stop = 'hit bedrock'; break }
-          if (b.name.includes('ore')) note(b.name, p)
+          if (/_ore$|^ancient_debris$/.test(b.name)) note(b.name, p)
           await equipPick(b)
           try { await bot.dig(b); dug++ } catch (e) { stop = 'dig failed: ' + e.message.slice(0, 30); break }
+        }
+        const leaky = [ahead, aheadHead].flatMap(p => perp.map(([ox, oz]) => p.offset(ox, 0, oz)))
+        for (const p of [...leaky, aheadHead.offset(0, 1, 0), ahead.offset(dx, 0, dz), aheadHead.offset(dx, 0, dz)]) {
+          const leak = bot.blockAt(p)
+          if (!stop && isHazard(leak) && !(await macroPlaceAt(Vec3, p.x, p.y, p.z, FILLER, false)).done) stop = `${leak.name} beside — could not plug it`
         }
         if (stop) break
         const under = base.offset(0, -1, 0)
@@ -5548,10 +5553,18 @@ app.get('/dig_tunnel', async (req, res) => {
         if (!stepped) { stop = 'cannot advance: nudge stalled'; break }
         const beside = perp.concat([[dx, dz]]).some(([ox, oz]) => bot.blockAt(ahead.offset(ox, -1, oz))?.boundingBox !== 'block')
         bot.setControlState('sneak', beside)
-        const here = bot.entity.position.floored()            // grab ore now exposed in the corridor walls (adjacent, fair)
-        for (const [ox, oz] of perp) for (const oy of [0, 1]) {
-          const wb = bot.blockAt(here.offset(ox, oy, oz))
-          if (wb && wb.name.includes('ore')) { note(wb.name, here.offset(ox, oy, oz)); await equipPick(wb); try { await bot.dig(wb); dug++ } catch (e) {} }
+        const here = bot.entity.position.floored()
+        const exposed = [[0, 2, 0], [0, -1, 0], ...perp.flatMap(([ox, oz]) => [[ox, 0, oz], [ox, 1, oz]])].map(o => here.offset(...o))
+        while (exposed.length) {
+          const at = exposed.shift()
+          const wb = bot.blockAt(at)
+          if (!wb || !/_ore$|^ancient_debris$/.test(wb.name) || at.distanceTo(here) > 3) continue
+          if (at.y !== here.y && at.y !== here.y + 1 && wb.name !== 'ancient_debris') continue
+          note(wb.name, at)
+          await equipPick(wb)
+          if (!await bot.dig(wb).then(() => true, () => false)) continue
+          dug++
+          exposed.push(...[[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].map(o => at.offset(...o)))
         }
         if (torchEvery > 0 && step % torchEvery === 0) { await macroPlaceAt(Vec3, here.x - dx, here.y, here.z - dz, ['torch'], false); await equipPick() }
         if (bot.inventory.emptySlotCount() === 0) { stop = 'inventory full'; break }
