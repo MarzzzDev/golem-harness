@@ -39,6 +39,26 @@ module.exports = (app, bot, { ok, err, claimLane, releaseLane }) => {
     }
   }
 
+  async function fillBare (radius, until) {
+    const seeds = Object.values(CROPS).map(c => c.seed)
+    const bare = bot.findBlocks({
+      matching: block => block.name === 'farmland',
+      useExtraInfo: block => bot.blockAt(block.position.offset(0, 1, 0))?.name === 'air',
+      maxDistance: radius,
+      count: 256
+    }).map(p => p.offset(0, 1, 0))
+    let sown = 0
+    while (bare.length && Date.now() < until) {
+      const seed = bot.inventory.items().find(i => seeds.includes(i.name))?.name
+      if (!seed) break
+      const at = nearest(bare)
+      bare.splice(bare.indexOf(at), 1)
+      if (away(at) > REACH) await walkTo(at, 2)
+      if (await replant(at, seed)) sown++
+    }
+    return sown
+  }
+
   app.get('/harvest', async (req, res) => {
     const radius = Math.min(24, parseFloat(req.query.radius || '10'))
     const until = Date.now() + 1000 * Math.min(100, parseFloat(req.query.seconds || '60'))
@@ -61,6 +81,7 @@ module.exports = (app, bot, { ok, err, claimLane, releaseLane }) => {
         if (await replant(at, seed)) sown++
       }
       await pickUp(radius, until)
+      sown += await fillBare(radius, until)
       ok(res, { cut, sown, outOfReach: skipped.size, stillRipe: ripeCrops(radius).length })
     } catch (e) {
       err(res, e)
