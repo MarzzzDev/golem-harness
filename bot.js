@@ -8,7 +8,6 @@ Movements.prototype.exclusionStep = function (block) {
   return plainStepCost.call(this, block) + (onMagma ? 30 : 0)
 }
 const { plugin: collectBlock } = require('mineflayer-collectblock')
-const armorManager = require('mineflayer-armor-manager')
 const express = require('express')
 const fs = require('fs')
 const { Vec3 } = require('vec3')
@@ -95,7 +94,6 @@ bot.on('resourcePack', (url, uuid) => {
 
 bot.loadPlugin(pathfinder)
 bot.loadPlugin(collectBlock)
-bot.loadPlugin(armorManager)   // auto-equip best armor (freebie for the survival ramp; no-op on Peaceful)
 
 let mcData = null
 let ready = false
@@ -2471,6 +2469,13 @@ const app = express()
 app.use((req, res, next) => {
   const query = req.query
   if (query.item && !query.name) Object.defineProperty(req, 'query', { value: { ...query, name: query.item } })
+  next()
+})
+const FRESH_START = 12000
+const LEGWORK = new Set(['goto', 'safe_goto', 'walk', 'travel', 'swim', 'dig_tunnel', 'dig_stair', 'mine', 'gather', 'collect', 'digat', 'placeitem', 'toss'])
+app.use((req, res, next) => {
+  const ago = Date.now() - bailedAt
+  if (LEGWORK.has(req.path.slice(1)) && ago < FRESH_START) return err(res, new Error(`ran home ${Math.round(ago / 1000)}s ago, look at /state before moving on`))
   next()
 })
 // ?brief=1 on ANY endpoint strips null/undefined fields from the reply — LLM pilots pay

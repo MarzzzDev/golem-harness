@@ -319,7 +319,7 @@ this project is unaffiliated fan tooling in the long mineflayer tradition.
 
 - **[mineflayer](https://github.com/PrismarineJS/mineflayer)** and the
   **[PrismarineJS](https://github.com/PrismarineJS)** ecosystem (prismarine-viewer,
-  mineflayer-pathfinder, mineflayer-collectblock, mineflayer-armor-manager, minecraft-data) — the arms,
+  mineflayer-pathfinder, mineflayer-collectblock, minecraft-data) — the arms,
   legs, and protocol. All MIT. This harness is a perception/fairness/piloting layer on top; it would be
   nothing without them.
 - A connection-hardening snippet adapted from **[Mindcraft](https://github.com/kolbytn/mindcraft)**'s
