@@ -2494,6 +2494,7 @@ const LEGWORK = new Set(['goto', 'safe_goto', 'walk', 'travel', 'swim', 'dig_tun
 app.use((req, res, next) => {
   const ago = Date.now() - bailedAt
   if (LEGWORK.has(req.path.slice(1)) && ago < FRESH_START) return err(res, new Error(`ran home ${Math.round(ago / 1000)}s ago, look at /state before moving on`))
+  if (LEGWORK.has(req.path.slice(1)) && req.query.world && bot.game?.dimension !== req.query.world) return err(res, new Error(`standing in the ${bot.game?.dimension}, not the ${req.query.world}`))
   next()
 })
 // ?brief=1 on ANY endpoint strips null/undefined fields from the reply — LLM pilots pay
@@ -2962,6 +2963,25 @@ async function fenceFight (names, seconds, floor, it) {
   }
   return { why, swings, down, healthBefore: +healthBefore.toFixed(1), health: +bot.health.toFixed(1) }
 }
+
+const parry = {
+  name: 'parry', on: false, active: false,
+  check () {
+    if (Date.now() < pilotLane.until && pilotLane.why === 'strike') return false
+    this.foe = Object.values(bot.entities).find(e => e.position && e.position.distanceTo(bot.entity.position) < 4.5 &&
+      (['hostile', 'heavy'].includes(mobClass(e)) || AGGRO_CONFIRMED.has(e.id)) && !/creeper|player/.test(e.name) && visiblePart(e, 3))
+    return !!this.foe && !!bestSword()
+  },
+  async act () {
+    jobs.stopAll()
+    claimLane('strike', 10000)
+    try {
+      const fight = await fenceFight([this.foe.name], 8, BAIL_HEALTH, bestSword())
+      emitEvent('combat', `parried ${this.foe.name}: ${fight.swings} swings, ${fight.down} down, HP ${fight.health}`)
+    } finally { releaseLane() }
+  }
+}
+reflexes.unshift(parry)
 
 app.get('/fence', async (req, res) => {
   if (!ready) return err(res, new Error('not ready'))
@@ -3449,7 +3469,7 @@ app.get('/place', async (req, res) => {
 app.get('/equip', async (req, res) => {
   try {
     const left = i => i.maxDurability - i.durabilityUsed || 0
-    const it = bot.inventory.items().filter(i => i.name === req.query.name).sort((a, b) => left(b) - left(a))[0]
+    const it = bot.inventory.items().filter(i => i.name === req.query.name && (req.query.from == null || i.slot === Number(req.query.from))).sort((a, b) => left(b) - left(a))[0]
     if (!it) return err(res, new Error(`no ${req.query.name}`))
     const worn = [[/_helmet$|_skull$|_head$/, 'head'], [/_chestplate$|^elytra$/, 'torso'], [/_leggings$/, 'legs'], [/_boots$/, 'feet'], [/^shield$/, 'off-hand']]
     const usual = worn.find(([pattern]) => pattern.test(it.name))
@@ -3727,6 +3747,40 @@ app.get('/chest', async (req, res) => {
     chest.close()
     ok(res, { at: round(cb.position), items })
   } catch (e) { err(res, e) }
+})
+app.get('/smith', async (req, res) => {
+  let table
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    const { item, with: addition = 'netherite_ingot', template = 'netherite_upgrade_smithing_template' } = req.query
+    if (!item) return err(res, new Error('item= required'))
+    const block = bot.findBlock({ matching: resolveBlockIds('smithing_table'), maxDistance: 16 })
+    if (!block) return err(res, new Error('no smithing table within 16'))
+    await bot.pathfinder.goto(new goals.GoalNear(block.position.x, block.position.y, block.position.z, 2))
+    table = await bot.openBlock(block)
+    for (const [cell, name] of [template, item, addition].entries()) {
+      const from = table.slots.findIndex((i, slot) => slot > 3 && i && i.name === name)
+      if (from < 0) throw new Error(`no ${name} in my bag`)
+      const { count } = table.slots[from]
+      await bot.clickWindow(from, 0, 0)
+      await bot.clickWindow(cell, 1, 0)
+      if (count > 1) await bot.clickWindow(from, 0, 0)
+    }
+    await bot.waitForTicks(10)
+    const result = table.slots[3]
+    if (!result) throw new Error('the smithing table makes nothing of that')
+    const made = { name: result.name, ...traits(result) }
+    if (req.query.dry) return ok(res, { offer: made })
+    const free = table.firstEmptyInventorySlot()
+    if (free == null) throw new Error('no room in my bag')
+    await bot.clickWindow(3, 0, 0)
+    await bot.clickWindow(free, 0, 0)
+    await bot.waitForTicks(6)
+    ok(res, { made })
+  } catch (e) { err(res, e) } finally {
+    if (table) try { bot.closeWindow(table) } catch (e) {}
+    await recount()
+  }
 })
 app.get('/slots', async (req, res) => {
   let window
