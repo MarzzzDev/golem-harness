@@ -937,7 +937,8 @@ async function sealLeaks (cells) {
   for (const p of [...cells].sort((a, b) => a.y - b.y)) {
     const leak = bot.blockAt(p)
     if (!leak || !MOLTEN.test(leak.name)) continue
-    const placed = await plug(p)
+    let placed = await plug(p)
+    for (let tries = 0; !placed.done && !placed.noItem && tries < 2; tries++) placed = await plug(p)
     if (!placed.done) return `${leak.name} beside, could not plug it at ${p.x},${p.y},${p.z}: ${placed.error || (placed.noItem ? 'no filler' : 'nothing to place against')}`
   }
   return null
@@ -1598,10 +1599,17 @@ async function mealBreak () {
   if (meal) await meal
 }
 let plainEquip = null
+const SLOW_DIG_MS = 6000
 bot.once('spawn', () => {
   const plainDig = bot.dig
   plainEquip = bot.equip
-  bot.dig = async (...args) => { await mealBreak(); return plainDig(...args) }
+  bot.dig = async (block, ...how) => {
+    await mealBreak()
+    const slow = () => block && bot.digTime(block) > SLOW_DIG_MS
+    if (slow()) await equipPickFor(block.name)
+    if (slow()) emitEvent('mine', `${block.name} takes ${Math.round(bot.digTime(block) / 1000)}s with ${bot.heldItem?.name || 'bare hands'}${bot.entity.onGround ? '' : ', my feet are off the ground'}`)
+    return plainDig(block, ...how)
+  }
   bot.activateEntity = async (entity) => {
     const position = entity.position.offset(0, (entity.height || 1) * 0.6, 0)
     await bot.lookAt(position, true)
