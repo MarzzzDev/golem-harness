@@ -927,12 +927,18 @@ async function clearSoftCover (p) {
   return bot.blockAt(p)
 }
 
+const MOLTEN = /lava|water/
 async function sealLeaks (cells) {
-  for (const p of cells) {
+  const plug = async (p, depth = 2) => {
+    const placed = await macroPlaceAt(Vec3, p.x, p.y, p.z, FILLER, false)
+    if (placed.done || !depth || bot.blockAt(p.offset(0, -1, 0))?.boundingBox === 'block') return placed
+    return (await plug(p.offset(0, -1, 0), depth - 1)).done ? macroPlaceAt(Vec3, p.x, p.y, p.z, FILLER, false) : placed
+  }
+  for (const p of [...cells].sort((a, b) => a.y - b.y)) {
     const leak = bot.blockAt(p)
-    if (!leak || !/lava|water/.test(leak.name)) continue
-    const { done } = await macroPlaceAt(Vec3, p.x, p.y, p.z, FILLER, false)
-    if (!done) return `${leak.name} beside, could not plug it`
+    if (!leak || !MOLTEN.test(leak.name)) continue
+    const placed = await plug(p)
+    if (!placed.done) return `${leak.name} beside, could not plug it at ${p.x},${p.y},${p.z}: ${placed.error || (placed.noItem ? 'no filler' : 'nothing to place against')}`
   }
   return null
 }
@@ -2488,6 +2494,14 @@ app.use((req, res, next) => {
   const query = req.query
   if (query.item && !query.name) Object.defineProperty(req, 'query', { value: { ...query, name: query.item } })
   next()
+})
+let lastStood = null
+setInterval(() => { if (bot.entity) lastStood = { world: bot.game.dimension, at: bot.entity.position.clone() } }, 250)
+bot.on('forcedMove', () => {
+  if (!lastStood || !jobs.busy()) return
+  if (lastStood.world === bot.game.dimension && lastStood.at.distanceTo(bot.entity.position) < 16) return
+  jobs.stopAll()
+  emitEvent('job', 'teleported away, running job stopped')
 })
 const FRESH_START = 12000
 const LEGWORK = new Set(['goto', 'safe_goto', 'walk', 'travel', 'swim', 'dig_tunnel', 'dig_stair', 'mine', 'gather', 'collect', 'digat', 'placeitem', 'pillar', 'toss'])
@@ -5573,6 +5587,7 @@ app.get('/dig_tunnel', async (req, res) => {
     }
     const length = Math.min(Math.max(1, parseInt(req.query.length || '12')), 64)
     const torchEvery = req.query.torch != null ? parseInt(req.query.torch) : 5   // 0 disables torches
+    const seal = req.query.seal === '1'
     const perp = dx !== 0 ? [[0, -1], [0, 1]] : [[-1, 0], [1, 0]]                 // wall offsets across the travel axis
     const dirName = dirParam || (dx ? (dx > 0 ? 'e' : 'w') : (dz > 0 ? 's' : 'n'))
 
@@ -5588,9 +5603,11 @@ app.get('/dig_tunnel', async (req, res) => {
         const base = bot.entity.position.floored()
         const ahead = base.offset(dx, 0, dz), aheadHead = ahead.offset(0, 1, 0), aheadFloor = ahead.offset(0, -1, 0)
         // SAFETY: refuse to breach lava/water — scan what digging ahead would expose
-        for (const p of [ahead.offset(dx, 0, dz), aheadHead.offset(dx, 0, dz), aheadFloor, aheadHead.offset(0, 1, 0)]) {
+        for (const p of seal ? [] : [ahead.offset(dx, 0, dz), aheadHead.offset(dx, 0, dz), aheadFloor, aheadHead.offset(0, 1, 0)]) {
           const hb = bot.blockAt(p); if (isHazard(hb)) { stop = `${hb.name} ahead — stopping short of it`; break }
         }
+        if (seal) stop = await sealLeaks([aheadHead, ahead])
+        if (seal && bot.health < BAIL_HEALTH + 4) stop = 'hurt while sealing'
         if (stop) break
         await equipPick()
         for (let tries = 0; tries < 48; tries++) {
@@ -5599,6 +5616,7 @@ app.get('/dig_tunnel', async (req, res) => {
           const p = blocking()
           if (!p) break
           const b = bot.blockAt(p)
+          if (seal && isHazard(b)) { stop = await sealLeaks([p]); if (stop) break; continue }
           if (b.name === 'bedrock') { stop = 'hit bedrock'; break }
           if (/_ore$|^ancient_debris$/.test(b.name)) note(b.name, p)
           await equipPickFor(b.name)
@@ -5611,7 +5629,7 @@ app.get('/dig_tunnel', async (req, res) => {
         if (bot.blockAt(under)?.boundingBox !== 'block') await macroPlaceAt(Vec3, under.x, under.y, under.z, FILLER, false)
         const fb = bot.blockAt(aheadFloor)                    // keep a solid floor so we don't fall / breach a drop
         if (!fb || fb.boundingBox !== 'block') {
-          if (isHazard(fb)) { stop = `${fb.name} below — stopping`; break }
+          if (isHazard(fb) && !seal) { stop = `${fb.name} below — stopping`; break }
           bot.setControlState('sneak', true)
           const r = await macroPlaceAt(Vec3, aheadFloor.x, aheadFloor.y, aheadFloor.z, FILLER, false)
           if (!r.done) { stop = 'gap in floor, nothing to fill it with'; break }
