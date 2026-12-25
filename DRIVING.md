@@ -129,7 +129,7 @@ The long-form companion — worked examples, techniques, and the field stories b
 | `/collect`   | `radius`                            | Walk over loose item drops to pick them up. |
 | `/gather`    | `resource amount radius`            | **Job.** Repeat find+mine until amount collected. Never digs straight down. |
 | `/dig_stair` | `dir up steps torch`                | **Job.** Carve a staircase through solid rock. `up=1` ascends (default); `up=0` or `-1` descends; `torch` is spacing-in-steps (default 4), not a flag. |
-| `/dig_tunnel`| `dir length torch`                  | **Job.** Carve a 1×2 corridor through solid rock; stops honestly at cavities/lava/water. |
+| `/dig_tunnel`| `dir length torch seal`             | **Job.** Carve a 1×2 corridor through solid rock; stops honestly at cavities/lava/water. `seal=1` plugs lava and keeps going: drink fire resistance first. |
 | `/pillar`    | `height`                            | Jump-and-place vertical access, UP only (descend by digging under your own feet). |
 | `/bridging`  | `on`                                | Arm/disarm deliberate scaffold placement for gap crossings; `/tidy` reclaims. |
 | `/tidy`      | `dry`                               | Mine back every scaffold block the pathfinder/bridging left; `dry=1` counts. |
@@ -138,7 +138,7 @@ The long-form companion — worked examples, techniques, and the field stories b
 | `/placeitem` | `name x y z face`                   | Place at an exact coordinate; `face=N\|S\|E\|W` sets stair ascend direction. |
 | `/sign`      | `x y z text face item`              | Place a sign AND write it (one editable moment). `text` URL-encoded, `\|` splits lines (≤4, ~15 chars); `face` aims a standing sign; sideways-only reference = wall sign. |
 | `/digat`     | `x y z`                             | Dig one specific block (auto-upgrades pick tier so drops aren't destroyed). |
-| `/equip`     | `name dest`                         | Equip an item (`dest`: hand, off-hand, head, torso, legs, feet). |
+| `/equip`     | `name dest from`                    | Equip an item (`dest`: hand, off-hand, head, torso, legs, feet). `from=<inventory slot>` picks between two of the same name. |
 | `/lookat`    | `x y z`                             | Aim the head at a point. |
 | `/chest`     | —                                   | Open + list the nearest chest (within 12). |
 | `/withdraw`  | `name count`                        | Take items from the nearest chest (name is substring). |
@@ -193,11 +193,13 @@ Call them through `./body.sh <verb> key=value ...`.
 | `/recount`   | —                                   | Resync the bag when counts look wrong. |
 
 Older verbs gained: `withdraw`/`deposit` take `x y z` of the chest, `digat` takes `silk=1` or
-`ench=fortune`, `toss` takes `slot`, `goto` takes `seconds`, `dig_tunnel` bridges gaps instead of stopping
+`ench=fortune`, `toss` takes `slot`, `goto` takes `seconds`, every moving verb takes `world=the_nether` and
+refuses when you are somewhere else, `dig_tunnel` bridges gaps instead of stopping
 and sneaks along open edges.
 
 Reflexes gained: `bail` (types `HOME_COMMAND` from `.env` at low health; off while that is empty),
-`creeper` (sword plus shield) and `eat`. Toggle them with `/reflexes`.
+`creeper` (sword plus shield) and `eat`, which also drinks a fire resistance potion from the bag when you
+catch fire or when the last one runs out next to lava. Toggle them with `/reflexes`.
 
 ### 👁️ Seeing — perceive the world
 | Endpoint    | Params            | Gives |

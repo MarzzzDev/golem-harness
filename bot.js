@@ -1523,8 +1523,23 @@ const autoEat = { name: 'eat', on: true }
 reflexes.push(autoEat)
 let meal = null
 let lastApple = 0
+const FIREPROOF_POTIONS = [11, 12]
+let fireproofEnds = 0
+bot.on('entityEffect', (entity, effect) => {
+  if (entity === bot.entity && effectName(effect) === 'FireResistance') fireproofEnds = Date.now() + effect.duration * 50
+})
+function wantsFireproofing () {
+  const left = fireproof() ? fireproofEnds - Date.now() : 0
+  if (left > 8000) return null
+  const lavaNear = () => bot.findBlock({ matching: mcData.blocksByName.lava.id, maxDistance: 3 })
+  if (!onFire() && !(left > 0 && lavaNear())) return null
+  return bot.inventory.items().find(i => i.name === 'potion' && FIREPROOF_POTIONS.includes(traits(i).potion)) || null
+}
+bot.on('health', () => { if (ready && onFire()) mealBreak() })
 function wantsMeal () {
   if (!ready || meal || !autoEat.on || bot.currentWindow || bot.health <= 0) return null
+  const bottle = wantsFireproofing()
+  if (bottle) return bottle
   const apple = bot.health <= 6 && Date.now() - lastApple > 15000 && bot.inventory.items().find(i => i.name === 'golden_apple')
   if (apple) return apple
   if (bot.food > 14 && !(bot.health < 18 && bot.food < 18)) return null
@@ -1757,7 +1772,8 @@ bot.on('health', async () => {
   await new Promise(r => setTimeout(r, 900))
   bot.pathfinder.goto(new goals.GoalBlock(HOME_WATER.x, HOME_WATER.y, HOME_WATER.z)).catch(() => {})
 })
-const isBurning = () => !!((bot.entity.metadata?.[0] ?? 0) & 1) || Date.now() - scorchedAt < 1500
+const onFire = () => !!((bot.entity.metadata?.[0] ?? 0) & 1)
+const isBurning = () => onFire() || Date.now() - scorchedAt < 1500
 bot.on('health', async () => {
   try {
     if (bot.health < lastHp - 0.5) {
