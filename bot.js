@@ -2477,7 +2477,7 @@ app.use((req, res, next) => {
   next()
 })
 const FRESH_START = 12000
-const LEGWORK = new Set(['goto', 'safe_goto', 'walk', 'travel', 'swim', 'dig_tunnel', 'dig_stair', 'mine', 'gather', 'collect', 'digat', 'placeitem', 'toss'])
+const LEGWORK = new Set(['goto', 'safe_goto', 'walk', 'travel', 'swim', 'dig_tunnel', 'dig_stair', 'mine', 'gather', 'collect', 'digat', 'placeitem', 'pillar', 'toss'])
 app.use((req, res, next) => {
   const ago = Date.now() - bailedAt
   if (LEGWORK.has(req.path.slice(1)) && ago < FRESH_START) return err(res, new Error(`ran home ${Math.round(ago / 1000)}s ago, look at /state before moving on`))
@@ -3052,6 +3052,7 @@ app.get('/entities', (req, res) => {
         type: en.type, name: en.name || en.username || en.displayName,
         pos: round(en.position), dist: +en.position.distanceTo(here).toFixed(1),
         ...(en.type === 'animal' && { id: en.id, baby: en.metadata?.[16] === true }),
+        ...(en.name === 'item' && { item: en.getDroppedItem()?.name, count: en.getDroppedItem()?.count }),
         ...(en.name === 'wither' && { health: en.metadata?.[9] })
       }))
       .sort((a, b) => a.dist - b.dist).slice(0, 30)
@@ -4007,7 +4008,7 @@ app.get('/farm', (req, res) => {
       await bot.equip(sword, 'hand')
       while (Date.now() < until && !job.cancelled) {
         const targets = Object.values(bot.entities)
-          .filter(e => ['hostile', 'creeper'].includes(mobClass(e)) && bot.entity.position.distanceTo(e.position) < 5)
+          .filter(e => ['hostile', 'heavy', 'creeper'].includes(mobClass(e)) && bot.entity.position.distanceTo(e.position) < 5)
           .map(e => ({ e, at: visiblePart(e, 3) })).filter(t => t.at)
           .sort((a, b) => (b.e.name === 'creeper') - (a.e.name === 'creeper'))
         if (targets.length) {
@@ -5189,7 +5190,9 @@ app.get('/pillar', async (req, res) => {
     const names = FILLER
     let placed = 0
     const y0 = Math.floor(bot.entity.position.y + 0.1)
+    const bailedBefore = bailedAt
     for (let i = 0; i < height; i++) {
+      if (bailedAt !== bailedBefore) return err(res, new Error(`ran home after ${placed} blocks`))
       const yBefore = Math.floor(bot.entity.position.y + 0.1)
       const below = bot.blockAt(bot.entity.position.offset(0, -0.1, 0).floored())
       if (!below || below.boundingBox !== 'block') return ok(res, { placed, rose: yBefore - y0, stopped: 'no solid footing to build on' })
