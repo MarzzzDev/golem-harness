@@ -160,7 +160,7 @@ The long-form companion — worked examples, techniques, and the field stories b
 | `/climb`     | —                                   | Mount and ascend a nearby ladder to its top. |
 | `/where`     | `name`                              | Player locator: live position or last-seen breadcrumb + bearing. |
 | `/blockat`   | `x y z`                             | Name + full block state of one seen block. The self-verification sense. |
-| `/reflexes`  | `name on`                           | List/toggle the reflex layer (combat, unstuck, current_watch, narrator, trek). |
+| `/reflexes`  | `name on`                           | List/toggle the reflex layer (combat, parry, unstuck, current_watch, narrator, trek). `parry` (off by default) stops the running job and fights whatever stands in sword reach, without chasing: use it with `combat` off in tight places. |
 | `/stance`    | `set`                               | Combat posture the reflex fights by: **guard** (default — melee closers, bow standoffs), **skirmish** (bow-first fire support, flee only blast radius), **vanguard** (chase + melee, room-clearing), **sentinel** (fight only what hits me). Get with no args. |
 
 ### Verbs this fork adds
@@ -185,6 +185,7 @@ Call them through `./body.sh <verb> key=value ...`.
 | `/furnace`   | `item fuel count`                   | Load a furnace and walk away. Call it again to take what is done. |
 | `/brew`      | `ingredient bottles count fuel take`| Work a brewing stand. `brewing: false` in the reply means nothing started. |
 | `/anvil`     | `item with count dry`               | Combine or repair. `dry=1` only shows the level cost. |
+| `/smith`     | `item with template dry`            | Smithing table within 16. Defaults to a netherite upgrade; name a trim template and `with=` its mineral for a trim. |
 | `/beacon`    | `item primary secondary x y z`      | Feed and set a beacon. |
 | `/villagers` | `radius`                            | Villagers around you, with ids and jobs. |
 | `/trades` `/trade` | `id` / `id index times`       | Read a villager's offers, then buy. |

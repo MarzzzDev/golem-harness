@@ -4055,7 +4055,11 @@ app.get('/activate', async (req, res) => {
 app.get('/unequip', async (req, res) => {
   try {
     const slots = req.query.slot ? [req.query.slot] : ['head', 'torso', 'legs', 'feet']
-    for (const slot of slots) if (bot.inventory.slots[bot.getEquipmentDestSlot(slot)]) await bot.unequip(slot)
+    for (const slot of slots) {
+      if (!bot.inventory.slots[bot.getEquipmentDestSlot(slot)]) continue
+      if (!bot.inventory.emptySlotCount()) return err(res, new Error(`bag full, the ${slot} item would drop`))
+      await bot.unequip(slot)
+    }
     ok(res, { unequipped: slots })
   } catch (e) { err(res, e) }
 })
@@ -5625,7 +5629,7 @@ app.get('/dig_tunnel', async (req, res) => {
           const at = exposed.shift()
           const wb = bot.blockAt(at)
           if (!wb || !/_ore$|^ancient_debris$/.test(wb.name) || at.distanceTo(here) > 3) continue
-          if (at.y !== here.y && at.y !== here.y + 1 && wb.name !== 'ancient_debris') continue
+          if (at.y !== here.y && at.y !== here.y + 1 && !/diamond|emerald|debris/.test(wb.name)) continue
           note(wb.name, at)
           await equipPick(wb)
           if (!await bot.dig(wb).then(() => true, () => false)) continue
