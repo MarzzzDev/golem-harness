@@ -5,7 +5,9 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
-    "postinstall": "patch-package"
+    "postinstall": "patch-package",
+    "test": "node --test desktop/play.test.js desktop/integration.test.js",
+    "desktop": "node desktop/start.js"
   },
   "keywords": [
     "minecraft",

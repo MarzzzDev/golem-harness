@@ -22,37 +22,48 @@ try {
   }
 } catch (e) {}
 
+const desktop = process.env.GOLEM_DESKTOP === '1'
 const HOST = process.env.MC_HOST || 'localhost'
 const PORT = parseInt(process.env.MC_PORT || '25565')
 const VERSION = process.env.MC_VERSION || '1.21.8'
-const USERNAME = process.env.MC_USER || 'Claude'
-const CTRL_PORT = parseInt(process.env.CTRL_PORT || '3000')
+const USERNAME = desktop ? 'Golem' : process.env.MC_USER || 'Claude'
+let CTRL_PORT = desktop ? 0 : parseInt(process.env.CTRL_PORT || '3000')
 const VIEW_PORT = parseInt(process.env.VIEW_PORT || '3001')
-// The control API is UNAUTHENTICATED — anyone who can reach it can drive the body and speak
-// as it in chat. It binds loopback-only by default; set BIND_HOST=0.0.0.0 only if you truly
-// want remote pilots, and understand what that means on your network.
-const BIND_HOST = process.env.BIND_HOST || '127.0.0.1'
-
+const BIND_HOST = desktop ? '127.0.0.1' : process.env.BIND_HOST || '127.0.0.1'
+const headers = desktop ? { 'x-golem-key': process.env.GOLEM_KEY } : {}
+const sendStatus = data => { if (desktop && process.connected) process.send(data) }
 const bot = mineflayer.createBot({
-  // MC_VERSION=auto lets mineflayer detect the server's version from the handshake
   host: HOST, port: PORT, username: USERNAME,
-  version: VERSION === 'auto' ? false : VERSION, auth: 'offline',
-  fakeHost: process.env.MC_LOGIN_KEY_FILE && fs.readFileSync(process.env.MC_LOGIN_KEY_FILE, 'utf8').trim(),
-  checkTimeoutInterval: 60000    // tolerate a slow server before assuming a keep-alive timeout
-  // NOTE on chat signing (2026-07-13): 'disableChatSigning: true' stops the sporadic
-  // 'chat_validation_failed' kick but the server then SILENTLY DROPS every outbound
-  // message (and /me emotes) — the bot goes mute while /chat still returns ok. Signed
-  // chat with a rare kick (~1 in 25 msgs, watchdog recovers in ~20s) beats unsigned
-  // muteness, so signing stays ON. Keep messages short; on kick: relaunch same port,
-  // reset heartbeat cursor.
+  version: VERSION === 'auto' ? false : VERSION,
+  ...(desktop ? {
+    auth: 'microsoft', profilesFolder: process.env.GOLEM_AUTH,
+    onMsaCode: ({ user_code }) => sendStatus({ code: user_code })
+  } : {
+    auth: 'offline',
+    fakeHost: process.env.MC_LOGIN_KEY_FILE && fs.readFileSync(process.env.MC_LOGIN_KEY_FILE, 'utf8').trim()
+  }),
+  checkTimeoutInterval: 60000
 })
+if (desktop) {
+  process.on('disconnect', () => process.exit())
+  process.on('message', msg => { if (msg === 'quit') bot.quit() })
+  bot._client.once('session', () => sendStatus({ phase: 'Joining', code: '' }))
+  bot.once('spawn', () => sendStatus({ phase: 'Online', name: bot.username, version: bot.version, code: '' }))
+  bot.on('error', e => {
+    if (!ready) {
+      sendStatus({ error: e.code || (e.message.includes('own minecraft') ? 'Check Java Edition ownership' : 'Login or connection failed. Check account, address and version.') })
+      setTimeout(() => process.exit(1), 300)
+    }
+  })
+  bot.on('kicked', () => sendStatus({ error: 'Server declined or ended the session. Check version, allowlist and server rules.' }))
+}
 
 // ---- connection hardening (cannibalized from Mindcraft's mcdata.js): cheap plumbing that keeps a
 // long-running bot alive on real servers. (a) throttle position/look packets to <=1 per 50ms so
 // pathfinder movement spam doesn't trip server anti-cheat and get us kicked; (b) swallow the common
 // 'PartialReadError' protocol-desync that would otherwise crash the client. Pure plumbing — it only
 // reorders OUTBOUND packets, so the bot's own position tracking (and our fairness/LOS) is untouched.
-try {
+if (!desktop) try {
   const _send = bot._client.write.bind(bot._client)
   const NOTHING_SEEN = { offset: 0, acknowledged: Buffer.alloc(3), checksum: 0 }
   const _write = (name, data) => {
@@ -86,7 +97,8 @@ try {
 
 const PACK_ACCEPTED = 3
 const PACK_LOADED = 0
-bot.on('resourcePack', (url, uuid) => {
+if (desktop) bot.on('resourcePack', (_, uuid) => bot._client.write('resource_pack_receive', { uuid: String(uuid), result: 1 }))
+else bot.on('resourcePack', (url, uuid) => {
   for (const result of [PACK_ACCEPTED, PACK_LOADED]) {
     bot._client.write('resource_pack_receive', { uuid: String(uuid), result })
   }
@@ -214,9 +226,9 @@ bot.once('spawn', () => {
   bot.pathfinder.bestHarvestTool = block => (block.material || '').includes('mineable/pickaxe') ? toolFor(block.name) : fastestTool(block)
   ready = true
   startReflexes()                     // start the always-on reflex loop (unstuck, +survival reflexes later)
-  console.log(`[bot] spawned as ${USERNAME} on ${bot.version} at`, vecStr(bot.entity.position))
+  console.log(`[bot] spawned as ${bot.username} on ${bot.version} at`, vecStr(bot.entity.position))
   // Seeing-layer (optional; never let it crash the bot)
-  try {
+  if (!desktop) try {
     const { mineflayer: viewer } = require('prismarine-viewer')
     // 07-14: the viewer's browser bundles were REBUILT with modern minecraft-data + a synthesized
     // 1.21.11 atlas (1.21.8 models — newest published assets; every block in this world predates
@@ -377,7 +389,7 @@ bot.on('messagestr', (text, position) => {
   if (position === 'game_info' || !text.trim()) return
   const said = text.match(/^<([^>]+)>\s*([\s\S]*)$/)
   const whispered = text.match(/^\[(\S+) -> me\]\s*([\s\S]*)$/) || text.match(/^(\S+) whispers to you: ([\s\S]*)$/)
-  if (said && said[1] === USERNAME) return
+  if (said && said[1] === bot.username) return
   if (whispered) pushChat(whispered[1], whispered[2], 'whisper')
   else if (said) pushChat(said[1], said[2], 'chat')
   else pushChat('server', text, 'system')
@@ -655,7 +667,7 @@ const waypoints = (() => {
   let map = {}
   try { map = JSON.parse(fs.readFileSync(FILE, 'utf8')) || {} } catch (e) { map = {} }
   for (const [n, w] of Object.entries(map)) {                 // normalize legacy {x,y,z} entries
-    if (w && typeof w === 'object') map[n] = { x: w.x, y: w.y, z: w.z, kind: w.kind || 'place', note: w.note || '', links: w.links || {} }
+    if (w && typeof w === 'object') map[n] = { x: w.x, y: w.y, z: w.z, dimension: w.dimension, kind: w.kind || 'place', note: w.note || '', links: w.links || {} }
   }
   function persist() { try { fs.writeFileSync(FILE, JSON.stringify(map, null, 2)) } catch (e) {} }
   return {
@@ -663,6 +675,7 @@ const waypoints = (() => {
       const prev = map[name] || {}
       map[name] = {
         x: coord.x, y: coord.y, z: coord.z,
+        dimension: desktop ? bot.game.dimension : undefined,
         kind: extra.kind || prev.kind || 'place',
         note: extra.note !== undefined ? extra.note : (prev.note || ''),
         links: prev.links || {}
@@ -1846,6 +1859,7 @@ bot.on('health', async () => {
   } catch (e) {}
 })
 bot.on('death', () => {
+  sendStatus({ died: true })
   try {
     const p = lastPosSafe || bot.entity.position
     const at = { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }
@@ -2514,6 +2528,11 @@ function hasLegalMove() {
 
 // ---- HTTP control layer ----
 const app = express()
+if (desktop) app.use((req, res, next) => {
+  if (!process.env.GOLEM_KEY || req.get('x-golem-key') !== process.env.GOLEM_KEY) return res.sendStatus(403)
+  if (['/record', '/snapshot', '/pov'].includes(req.path.toLowerCase().replace(/\/+$/, ''))) return res.json({ ok: false, error: 'Viewer disabled in desktop mode. Use scene or vista.' })
+  next()
+})
 app.use((req, res, next) => {
   const query = req.query
   if (query.item && !query.name) Object.defineProperty(req, 'query', { value: { ...query, name: query.item } })
@@ -3600,7 +3619,7 @@ app.get('/batch', async (req, res) => {
       if (/^\/(batch|stream)\b/.test(step)) { results.push({ step, ok: false, error: 'refused: no nesting' }); break }
       let r
       try {
-        const resp = await fetch(`http://127.0.0.1:${CTRL_PORT}${step}`)
+        const resp = await fetch(`http://127.0.0.1:${CTRL_PORT}${step}`, { headers, redirect: 'error' })
         r = await resp.json()
       } catch (e2) { r = { ok: false, error: 'dispatch failed: ' + e2.message } }
       results.push({ step, ...r })
@@ -4579,6 +4598,7 @@ app.get('/goto_wp', async (req, res) => {
     if (!name) return err(res, new Error('name required'))
     const wp = waypoints.get(name)
     if (!wp) return err(res, new Error('unknown waypoint: ' + name))
+    if (desktop && wp.dimension && wp.dimension !== bot.game.dimension) throw Error('Waypoint is in ' + wp.dimension)
     const range = parseInt(req.query.range || '1')
     const Vec3v = require('vec3').Vec3
     claimLane('goto_wp', 120000)                   // soft lane: my legs, my walk (07-21)
@@ -6321,4 +6341,8 @@ app.get('/smelt', async (req, res) => {
   } catch (e) { err(res, e) }
 })
 
-app.listen(CTRL_PORT, BIND_HOST, () => console.log(`[bot] control API on http://${BIND_HOST}:${CTRL_PORT}`))
+const control = app.listen(CTRL_PORT, BIND_HOST, () => {
+  CTRL_PORT = control.address().port
+  sendStatus({ port: CTRL_PORT })
+  console.log(`[bot] control API on http://${BIND_HOST}:${CTRL_PORT}`)
+})

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Golem • Java Edition</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#e8f3ec;background:radial-gradient(ellipse at top left,#20372e,transparent 58%),#0c1415;font:15px/1.5 system-ui,sans-serif;min-height:100vh}
+main{width:min(1060px,94%);margin:auto;padding:5vh 0}header,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{margin-bottom:24px}h1{font-size:28px;letter-spacing:-1px;margin:0}header span{margin-left:auto;background:#203831;border-radius:20px;padding:7px 16px;color:#a6eac0}
+section{padding:21px;border:1px solid #324741;background:#142120;border-radius:17px;margin-bottom:15px}h2{font-size:18px;margin:0 0 14px}small,label,p{color:#aec2bb}p{margin:8px 0}
+input,textarea,select,button{background:#0d1919;color:inherit;font:inherit;border:1px solid #405752;border-radius:9px;padding:10px 13px;max-width:100%}button{background:#233934;cursor:pointer;font-weight:600}button:hover{border-color:#9cdbab}button:disabled{opacity:.55;cursor:default}
+.primary{background:#aff1ac;color:#15271f}.stop{background:#713636}.grow{flex:1;min-width:120px}a{color:#aff1ac}#error{color:#ffb194;white-space:pre-wrap}pre,textarea{width:100%;font:14px/1.55 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:300px;overflow:auto}#code{font: bold 26px monospace;letter-spacing:3px;color:#ffd599}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}#vitals{font:16px/1.7 Consolas,monospace;color:#aff1ac}#places{margin:10px 0}#radar{float:right;width:155px;height:155px;margin-left:10px}summary{cursor:pointer;margin:12px 0}#live{position:sticky;top:6px;z-index:1}#log{color:#c6e7d2} [hidden]{display:none!important}@media(max-width:760px){.grid{display:block}main{padding-top:18px}#radar{width:125px;height:125px}}
+</style></head>
+<body><main>
+<header><svg width="44" height="44" viewBox="0 0 32 32" aria-hidden="true"><path fill="#ade7ad" d="M4 4h24v22H4z"/><path fill="#698c79" d="M4 4h24v4H4zM8 24h16v6H8z"/><path fill="#132521" d="M7 12h18v6H7z"/><path fill="#ffd381" d="M9 13h4v4H9zM19 13h4v4h-4z"/></svg><div><h1>Golem</h1><small>JAVA EDITION &nbsp; / &nbsp; WINDOWS</small></div><span id="phase">Starting</span></header>
+<section id="setup">
+<h2>Choose your world</h2>
+<form id="join">
+<div class="row"><select id="mode" aria-label="World type"><option value="server">Remote server</option><option value="solo">Solo world</option></select>
+<input class="grow" id="server" aria-label="Server" placeholder="play.example.net or IP:port" maxlength="255" required>
+<select id="version" aria-label="Java version"></select><button class="primary" id="connect">Connect</button></div>
+<div id="solo" hidden><p>Private survival world · Java 1.21.11 · Java 21 required. First launch downloads 56 MB from Mojang. Your save stays on this PC.</p>
+<label id="terms"><input type="checkbox" id="agree"> I accept the <a target="_blank" rel="noopener" href="https://www.minecraft.net/en-us/eula">Minecraft EULA</a> for this server.</label></div>
+</form>
+<p>Sign in with the Microsoft account that owns Java Edition. Leave your other game session first. Only use automation where allowed.</p>
+<button id="forget">Forget saved sign-in</button>
+</section>
+<section id="live" hidden><div class="row"><div class="grow" id="vitals"></div><button id="stop" class="stop">Stop actions</button><button id="leave">Disconnect</button></div>
+<div id="login" hidden><p>Enter this code at <a target="_blank" rel="noopener" href="https://www.microsoft.com/link">microsoft.com/link</a>. Keep the code private.</p><strong id="code"></strong></div></section>
+<p id="error" role="alert"></p>
+<div id="play" class="grid" hidden>
+<div><section><canvas id="radar" width="310" height="310"></canvas><h2>Nearby · 24 blocks</h2><pre id="near"></pre><div style="clear:both"></div><p id="kit"></p>
+<div class="row"><button data-v="inventory">Inventory</button><button data-v="outfit">Fill armor slots</button><button data-v="eat">Eat</button><button data-v="collect">Collect drops</button><button data-v="jobs">Jobs</button></div></section>
+<section><h2>Travel</h2><form id="mark" class="row"><input id="place" class="grow" placeholder="Waypoint name" pattern="[a-zA-Z0-9_]{1,32}" required><button>Save here</button></form>
+<div class="row" id="places"></div><form id="go" class="row"><input class="grow" id="xyz" placeholder="X Y Z" required><button>Walk to</button></form></section>
+<section><h2>Actions</h2><form class="row" id="command"><input class="grow" id="cmd" list="verbs" placeholder="find name=oak_log" required><datalist id="verbs"><option>gather resource=oak_log amount=4</option><option>find name=iron_ore</option><option>follow name=Player</option><option>craft name=stick count=4</option><option>scene</option><option>farm</option><option>sleep</option><option>jobs</option></datalist><button>Run</button></form><pre id="log" aria-live="polite"></pre></section></div>
+<div><section><h2>Play with Codex</h2><p>Open <b>Pilot.cmd</b> beside Play.cmd and give it a goal. It uses your ChatGPT sign-in. Keep this dashboard open for manual control.</p></section>
+<section><h2>Plan a route</h2><p>Enter up to eight steps, one per line. Checkpoints stop the plan at low health, underwater, on fire or after a dimension change.</p>
+<textarea id="steps" rows="6" placeholder="kit&#10;visit camp&#10;find oak_log&#10;collect"></textarea>
+<div class="row"><button class="primary" id="run">Run plan</button><button id="copy">Copy for Gemini</button></div>
+<p>For Gemini, copy a snapshot with coordinates, supplies, waypoints and nearby entities. Paste into <a href="https://gemini.google.com/" target="_blank" rel="noopener">Gemini</a> with your goal. Review its steps here before running.</p>
+<details><summary>Available steps</summary><pre>survey   ·   kit   ·   state
+visit camp
+goto 100 64 -30
+find oak_log
+equip stone_axe
+eat
+collect</pre></details><p id="progress"></p></section></div>
+</div>
+<small>Local controls only · Disconnect before closing the launcher. Closing this tab leaves the player online.</small>
+</main><script src="/ui.js"></script></body></html>
