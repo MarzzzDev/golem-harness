@@ -927,6 +927,16 @@ async function clearSoftCover (p) {
   return bot.blockAt(p)
 }
 
+async function sealLeaks (cells) {
+  for (const p of cells) {
+    const leak = bot.blockAt(p)
+    if (!leak || !/lava|water/.test(leak.name)) continue
+    const { done } = await macroPlaceAt(Vec3, p.x, p.y, p.z, FILLER, false)
+    if (!done) return `${leak.name} beside, could not plug it`
+  }
+  return null
+}
+
 async function macroPlaceAt(Vec3, x, y, z, names, walk = true) {
   const target = new Vec3(x, y, z)
   const tb = bot.blockAt(target)
@@ -5509,7 +5519,7 @@ app.get('/dig_tunnel', async (req, res) => {
     const dirName = dirParam || (dx ? (dx > 0 ? 'e' : 'w') : (dz > 0 ? 's' : 'n'))
 
     const { id } = jobs.start(`dig_tunnel ${dirName} x${length}`, async (job) => {
-      let dug = 0, stop = null
+      let dug = 0, stop = null, stalls = 0
       const found = {}
       const note = (n, p) => { found[n] = (found[n] || 0) + 1; emitEvent('mine', `struck ${n} @ ${p.x},${p.y},${p.z}`) }
       const isHazard = (b) => b && (b.name.includes('lava') || b.name.includes('water'))
@@ -5525,19 +5535,19 @@ app.get('/dig_tunnel', async (req, res) => {
         }
         if (stop) break
         await equipPick()
-        for (const p of [aheadHead, ahead]) {                 // dig head then feet
+        for (let tries = 0; tries < 48; tries++) {
+          const blocking = () => [aheadHead, ahead].find(c => !/(^|_)air$/.test(bot.blockAt(c)?.name || 'air'))
+          if (!blocking()) await bot.waitForTicks(tries ? 4 : 0)
+          const p = blocking()
+          if (!p) break
           const b = bot.blockAt(p)
-          if (!b || b.name === 'air') continue
           if (b.name === 'bedrock') { stop = 'hit bedrock'; break }
           if (/_ore$|^ancient_debris$/.test(b.name)) note(b.name, p)
-          await equipPick(b)
+          await equipPickFor(b.name)
           try { await bot.dig(b); dug++ } catch (e) { stop = 'dig failed: ' + e.message.slice(0, 30); break }
         }
-        const leaky = [ahead, aheadHead].flatMap(p => perp.map(([ox, oz]) => p.offset(ox, 0, oz)))
-        for (const p of [...leaky, aheadHead.offset(0, 1, 0), ahead.offset(dx, 0, dz), aheadHead.offset(dx, 0, dz)]) {
-          const leak = bot.blockAt(p)
-          if (!stop && isHazard(leak) && !(await macroPlaceAt(Vec3, p.x, p.y, p.z, FILLER, false)).done) stop = `${leak.name} beside — could not plug it`
-        }
+        const leaky = [ahead, aheadHead].flatMap(p => [...perp, [dx, dz]].map(([ox, oz]) => p.offset(ox, 0, oz)))
+        if (!stop) stop = await sealLeaks([...leaky, aheadHead.offset(0, 1, 0)])
         if (stop) break
         const under = base.offset(0, -1, 0)
         if (bot.blockAt(under)?.boundingBox !== 'block') await macroPlaceAt(Vec3, under.x, under.y, under.z, FILLER, false)
@@ -5550,7 +5560,9 @@ app.get('/dig_tunnel', async (req, res) => {
           await equipPick()
         }
         const stepped = await nudgeInto(ahead, false)
+        if (!stepped && ++stalls < 4) { await bot.waitForTicks(5); continue }
         if (!stepped) { stop = 'cannot advance: nudge stalled'; break }
+        stalls = 0
         const beside = perp.concat([[dx, dz]]).some(([ox, oz]) => bot.blockAt(ahead.offset(ox, -1, oz))?.boundingBox !== 'block')
         bot.setControlState('sneak', beside)
         const here = bot.entity.position.floored()
@@ -5637,6 +5649,10 @@ app.get('/dig_stair', async (req, res) => {
           await equipPick(fallen)
           try { await bot.dig(fallen); dug++ } catch (e) { stop = 'dig failed: ' + e.message.slice(0, 26) }
         }
+        const sides = [[dz, dx], [-dz, -dx]]
+        const leaky = [feet, head, above].flatMap(p => [...sides, [dx, dz]].map(([ox, oz]) => p.offset(ox, 0, oz)))
+        const overhead = launch.flatMap(p => [[0, 1, 0], [-dx, 0, -dz], ...sides.map(([ox, oz]) => [ox, 0, oz])].map(o => p.offset(...o)))
+        if (!stop) stop = await sealLeaks([...leaky, above.offset(0, 1, 0), ...overhead])
         if (stop) break
         const tb = bot.blockAt(tread)                                      // need a tread to stand on
         if (!tb || tb.boundingBox !== 'block') {
