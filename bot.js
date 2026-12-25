@@ -917,7 +917,9 @@ const GATHER_MAX_RISE = 4   // don't target logs more than ~4 above feet — out
 // so a snowy plain bricked every build verb with "cell occupied by snow" / silent skips.
 // Doctrine: never treat soft cover as an obstacle OR as a reference face; break it (instant
 // with any tool) so placement lands in honest air.
-const SOFT_COVER = new Set(['snow', 'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush'])
+const SOFT_COVER = new Set(['snow', 'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush',
+  'twisting_vines', 'twisting_vines_plant', 'weeping_vines', 'weeping_vines_plant', 'nether_sprouts',
+  'warped_roots', 'crimson_roots', 'warped_fungus', 'crimson_fungus', 'vine', 'cave_vines', 'cave_vines_plant', 'fire', 'soul_fire'])
 const isSoftCover = (b) => !!b && SOFT_COVER.has(b.name)
 async function clearSoftCover (p) {
   const b = bot.blockAt(p)
