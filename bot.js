@@ -3200,9 +3200,21 @@ async function wadeOut (dest) {
     return false
   } finally { bot.clearControlStates() }
 }
+const HOLLOW = /^(composter|hopper|(\w+_)?cauldron)$/
+async function hopOut (dest) {
+  for (let hops = 0; hops < 4 && HOLLOW.test(bot.blockAt(bot.entity.position)?.name); hops++) {
+    await bot.lookAt(new Vec3(dest.x + 0.5, bot.entity.position.y + 1.6, dest.z + 0.5), true)
+    bot.setControlState('jump', true)
+    bot.setControlState('forward', true)
+    await bot.waitForTicks(12)
+    bot.clearControlStates()
+    await bot.waitForTicks(6)
+  }
+}
 async function persistentGoto (dest, range, wanted) {
   const deadline = Date.now() + 40000
   await getOut()
+  await hopOut(dest)
   let r = await stagedGoto(dest, range, { wanted })
   while (!r.arrived && wanted() && INTERRUPTED.test(r.reason || '') && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 800))
@@ -4075,11 +4087,15 @@ app.get('/sleep', async (req, res) => {
   try {
     if (!ready) return err(res, new Error('not ready'))
     if (bot.isSleeping) return ok(res, { asleep: true })
-    const beds = bot.findBlocks({ matching: b => bot.isABed(b), maxDistance: 24, count: 4 })
+    const beds = bot.findBlocks({ matching: b => bot.isABed(b), maxDistance: 24, count: 32 })
     if (!beds.length) return err(res, new Error('no bed within 24'))
-    await bot.pathfinder.goto(new goals.GoalNear(beds[0].x, beds[0].y, beds[0].z, 1))
-    await bot.sleep(bot.blockAt(beds[0]))
-    ok(res, { asleep: true, bed: round(beds[0]) })
+    for (const bed of beds) {
+      await bot.pathfinder.goto(new goals.GoalNear(bed.x, bed.y, bed.z, 1)).catch(() => {})
+      const refusal = await bot.sleep(bot.blockAt(bed)).then(() => null, e => e.message)
+      if (!refusal) return ok(res, { asleep: true, bed: round(bed) })
+      if (!/occupied|too far|click/.test(refusal)) return err(res, new Error(refusal))
+    }
+    err(res, new Error('every bed within 24 is taken or out of reach'))
   } catch (e) { err(res, e) }
 })
 app.get('/wake', async (req, res) => {
