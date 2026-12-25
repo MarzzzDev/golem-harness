@@ -2322,7 +2322,7 @@ reflexes.unshift({
 // time — the pathfinder's plan-time safety cannot see a moving hazard, and the flee latch sprints
 // a committed vector. Body-level veto, priority ABOVE combat: burns kill faster than brawls.
 // Any exposed lava in the near shell = kill goal + controls NOW, back away, tell the pilot.)
-const effectName = e => (Object.values(mcData.effectsByName).find(k => k.id === e.id) || {}).name || String(e.id)
+const effectName = e => (Object.values(bot.registry.effectsByName).find(k => k.id === e.id) || {}).name || String(e.id)
 const activeEffects = () => Object.values(bot.entity.effects || {}).map(effectName)
 const fireproof = () => activeEffects().includes('FireResistance')
 reflexes.unshift({
