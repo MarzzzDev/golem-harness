@@ -1731,6 +1731,7 @@ bot.on('health', async () => {
   }
   bailedAt = Date.now()
   bails++
+  walkTurn++
   emitEvent('bail', `HP ${bot.health.toFixed(1)}, going home`)
   bot.chat(HOME_COMMAND)
   try { stopFollow() } catch (e) {}
