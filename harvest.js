@@ -1,0 +1,71 @@
+const { Vec3 } = require('vec3')
+const { goals } = require('mineflayer-pathfinder')
+
+const CROPS = {
+  wheat: { ripe: 7, seed: 'wheat_seeds' },
+  carrots: { ripe: 7, seed: 'carrot' },
+  potatoes: { ripe: 7, seed: 'potato' },
+  beetroots: { ripe: 3, seed: 'beetroot_seeds' },
+  nether_wart: { ripe: 3, seed: 'nether_wart' }
+}
+const REACH = 3.8
+
+module.exports = (app, bot, { ok, err, claimLane, releaseLane }) => {
+  const isRipe = block => CROPS[block.name] && Number(block.getProperties().age) === CROPS[block.name].ripe
+  const away = at => bot.entity.position.distanceTo(at.offset(0.5, 0, 0.5))
+  const nearest = spots => spots.sort((a, b) => away(a) - away(b))[0]
+  const ripeCrops = radius => bot.findBlocks({ matching: isRipe, maxDistance: radius, count: 512 })
+
+  async function walkTo (at, range) {
+    await bot.pathfinder.goto(new goals.GoalNear(at.x, at.y, at.z, range)).catch(() => {})
+  }
+
+  async function replant (at, seed) {
+    const stock = bot.inventory.items().find(i => i.name === seed)
+    if (!stock) return false
+    if (bot.heldItem?.name !== seed) await bot.equip(stock, 'hand')
+    await bot.placeBlock(bot.blockAt(at.offset(0, -1, 0)), new Vec3(0, 1, 0)).catch(() => {})
+    return bot.blockAt(at)?.name !== 'air'
+  }
+
+  async function pickUp (radius, until) {
+    const drops = () => Object.values(bot.entities).filter(e => e.name === 'item' && e.position.distanceTo(bot.entity.position) < radius)
+    const left = new Set()
+    while (Date.now() < until) {
+      const drop = drops().filter(e => !left.has(e.id)).sort((a, b) => away(a.position) - away(b.position))[0]
+      if (!drop) return
+      left.add(drop.id)
+      await walkTo(drop.position.floored(), 0)
+    }
+  }
+
+  app.get('/harvest', async (req, res) => {
+    const radius = Math.min(24, parseFloat(req.query.radius || '10'))
+    const until = Date.now() + 1000 * Math.min(100, parseFloat(req.query.seconds || '60'))
+    const skipped = new Set()
+    let cut = 0
+    let sown = 0
+    claimLane('harvest', until - Date.now())
+    try {
+      while (Date.now() < until) {
+        const at = nearest(ripeCrops(radius).filter(p => !skipped.has(`${p}`)))
+        if (!at) break
+        if (away(at) > REACH) await walkTo(at, 2)
+        if (away(at) > REACH + 0.7) {
+          skipped.add(`${at}`)
+          continue
+        }
+        const { seed } = CROPS[bot.blockAt(at).name]
+        await bot.dig(bot.blockAt(at), true)
+        cut++
+        if (await replant(at, seed)) sown++
+      }
+      await pickUp(radius, until)
+      ok(res, { cut, sown, outOfReach: skipped.size, stillRipe: ripeCrops(radius).length })
+    } catch (e) {
+      err(res, e)
+    } finally {
+      releaseLane()
+    }
+  })
+}

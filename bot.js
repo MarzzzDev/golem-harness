@@ -1529,7 +1529,13 @@ async function drink (bottle) {
   bot.deactivateItem()
   if (bot.heldItem && bot.heldItem.name === bottle.name) throw new Error(`still holding the ${bottle.name}, it was not drunk`)
 }
-async function swallow (food) {
+let mouth = Promise.resolve()
+function swallow (food) {
+  const bite = mouth.then(() => eatNow(food))
+  mouth = bite.catch(() => {})
+  return bite
+}
+async function eatNow (food) {
   if (/^(potion|ominous_bottle|milk_bucket)$/.test(food.name)) return drink(food)
   await plainEquip(food, 'hand')
   if (food.name === 'golden_apple') lastApple = Date.now()
@@ -2269,8 +2275,7 @@ reflexes.unshift({
         const bite = everydayFood()
         if (bite) {
           const prevHeld = bot.heldItem
-          await bot.equip(bite, 'hand')
-          await bot.consume()
+          await swallow(bite)
           emitEvent('combat', `refueled on ${bite.name} after the fight — food ${bot.food}/20`)
           if (prevHeld) await bot.equip(prevHeld, 'hand')
         }
@@ -2502,6 +2507,7 @@ const err = (res, e) => res.json({ ok: false, error: e.message || String(e) })
 const { getOut } = require('./sail')(app, bot, { ok, err })
 const { surface } = require('./swim')(app, bot, { ok, err })
 require('./travel')(app, bot, { ok, err, claimLane, releaseLane, getOut })
+require('./harvest')(app, bot, { ok, err, claimLane, releaseLane })
 
 let lastTickSnap = null   // /tick?delta=1 diffs against the previous tick (single-pilot assumption)
 // GET /tick?chat=&ev= : the ONE-CALL HEARTBEAT (bones_ham's ask, 07-21 — the pilot's
