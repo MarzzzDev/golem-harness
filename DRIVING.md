@@ -179,7 +179,7 @@ Call them through `./body.sh <verb> key=value ...`.
 | `/swim`      | `x y z range seconds` or `up=1`     | Swim, minding breath; `up=1` surfaces. |
 | `/sail`      | `x z seconds` or `off=1`            | Place a boat and row; `off=1` gets out and takes the boat along. |
 | `/harvest`   | `radius seconds`                    | Reap every ripe crop around you, replant each one, pick up the drops. |
-| `/farm`      | `seconds`                           | **Job.** Stand still at a mob farm and swing the sword at whatever drops into reach. |
+| `/farm`      | `seconds name`                      | **Job.** Stand still and swing the sword at whatever hostile comes into reach, plus the mobs in `name` (piglins do not count as hostile by themselves). |
 | `/sleep` `/wake` | —                               | Bed in, bed out. |
 | `/slots`     | `x y z take put slot count from`    | A container slot by slot; `take=0,1` or `put=<item> slot=N`. |
 | `/furnace`   | `item fuel count`                   | Load a furnace and walk away. Call it again to take what is done. |

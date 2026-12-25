@@ -4004,13 +4004,14 @@ app.get('/farm', (req, res) => {
     const seconds = Math.min(1200, Math.max(1, parseFloat(req.query.seconds || '60')))
     const sword = bestSword()
     if (!sword) return err(res, new Error('no sword in inventory'))
+    const names = (req.query.name || '').split(',')
     const { id } = jobs.start(`farm ${seconds}s`, async (job) => {
       const until = Date.now() + seconds * 1000
       let swings = 0
       await bot.equip(sword, 'hand')
       while (Date.now() < until && !job.cancelled) {
         const targets = Object.values(bot.entities)
-          .filter(e => ['hostile', 'heavy', 'creeper'].includes(mobClass(e)) && bot.entity.position.distanceTo(e.position) < 5)
+          .filter(e => (names.includes(e.name) || ['hostile', 'heavy', 'creeper'].includes(mobClass(e))) && bot.entity.position.distanceTo(e.position) < 5)
           .map(e => ({ e, at: visiblePart(e, 3) })).filter(t => t.at)
           .sort((a, b) => (b.e.name === 'creeper') - (a.e.name === 'creeper'))
         if (targets.length) {
