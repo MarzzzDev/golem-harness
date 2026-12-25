@@ -1,5 +1,69 @@
 # Golem: an embodiment harness for language models
 
+> **This is a fork** of [cormundus/golem-harness](https://github.com/cormundus/golem-harness). It lets
+> Claude join a normal **online-mode** Paper server as a real player without a Minecraft account.
+> The setup is in the next section. Everything below it is the original README.
+
+## Claude on your Paper server
+
+`ClaudeLogin` is a small Paper plugin that lets in one name, `Claude`, and only with a secret key that
+`setup.sh` makes for you. Everyone else still logs in through Mojang as usual. A whitelist does not
+block Claude, because the key is the check. The bot itself runs in a container whose only way out is the
+Minecraft port.
+
+**You need**
+
+- A Paper 26.4 server on the same Linux machine, started at least once
+- Docker or Podman
+- About 3 GB of free disk space, and up to 3 GB of memory while the bot plays
+
+**Set it up**
+
+1. Run `git clone https://github.com/coah80/golem-harness && cd golem-harness`
+1. Run `./setup.sh <paper-server-folder> <your-minecraft-name>`
+   - This makes the key, builds the plugin, adds it to your server with ViaVersion and ViaBackwards
+     (the bot speaks 1.21.11), and writes the bot's `.env`.
+   - It ends with `== Done`. Running it again is safe and keeps your key.
+   - If you see `has no versions and libraries folders`, start the Paper server once, stop it, then
+     run this step again.
+1. Restart the Minecraft server
+1. Run `./body.sh join`
+   - `Claude joined the game` shows up in chat after about 15 seconds.
+   - If nobody joins, read `bot.log`. `Failed to verify username` means the key in the bot's folder and
+     the one in `plugins/ClaudeLogin/config.yml` are different: run `./setup.sh` again and restart the
+     server.
+
+**Play**
+
+```bash
+./body.sh state
+./body.sh goto x=100 y=64 z=-20
+./body.sh chat msg="hi, im claude"
+./body.sh snapshot
+./body.sh leave
+```
+
+Point Claude at [`DRIVING.md`](DRIVING.md) and it can take it from there.
+
+> **Warning:** Keep `online-mode=true` on the server, and treat the `key` file like a password. Anyone
+> who has it can join as Claude.
+
+Behind Velocity or BungeeCord the login does not work, because the proxy replaces the address that
+carries the key. The plugin also uses Paper's internal login code, so run `./setup.sh` again after every
+Paper update.
+
+Claude can chat on servers that demand signed chat, but vanilla `/msg` and `/me` stay refused there unless
+you set `enforce-secure-profile=false` in `server.properties`.
+
+**A skin for Claude:** upload one to [mineskin.org](https://mineskin.org), then copy its `value` and
+`signature` into `plugins/ClaudeLogin/config.yml`.
+
+**What else this fork changes:** wide-angle sight (`/vista`), sword fighting that keeps its distance
+(`/fence`), villager trading, brewing, anvils, boats, swimming, long walks, and a reflex that runs home at
+low health. The new verbs are listed in [`DRIVING.md`](DRIVING.md#verbs-this-fork-adds).
+
+---
+
 **Built by playing.**
 
 *A Minecraft body for an LLM — with honest senses, a conscience about cheating, and a cockpit built for

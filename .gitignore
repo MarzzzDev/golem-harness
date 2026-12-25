@@ -4,6 +4,9 @@ node_modules/
 
 # environment / per-session state
 .env
+key
+pipe/
+plugin/*.jar
 heartbeat_cursor.txt
 stop.flag
 *.log
