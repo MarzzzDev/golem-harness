@@ -2,6 +2,11 @@
 // Doing-layer: structured perception + actions over a tiny HTTP API (drive with curl).
 const mineflayer = require('mineflayer')
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
+const plainStepCost = Movements.prototype.exclusionStep
+Movements.prototype.exclusionStep = function (block) {
+  const onMagma = block.position && this.getBlock(block.position, 0, -1, 0).name === 'magma_block'
+  return plainStepCost.call(this, block) + (onMagma ? 30 : 0)
+}
 const { plugin: collectBlock } = require('mineflayer-collectblock')
 const armorManager = require('mineflayer-armor-manager')
 const express = require('express')
@@ -33,6 +38,7 @@ const bot = mineflayer.createBot({
   // MC_VERSION=auto lets mineflayer detect the server's version from the handshake
   host: HOST, port: PORT, username: USERNAME,
   version: VERSION === 'auto' ? false : VERSION, auth: 'offline',
+  fakeHost: process.env.MC_LOGIN_KEY_FILE && fs.readFileSync(process.env.MC_LOGIN_KEY_FILE, 'utf8').trim(),
   checkTimeoutInterval: 60000    // tolerate a slow server before assuming a keep-alive timeout
   // NOTE on chat signing (2026-07-13): 'disableChatSigning: true' stops the sporadic
   // 'chat_validation_failed' kick but the server then SILENTLY DROPS every outbound
@@ -48,7 +54,14 @@ const bot = mineflayer.createBot({
 // 'PartialReadError' protocol-desync that would otherwise crash the client. Pure plumbing — it only
 // reorders OUTBOUND packets, so the bot's own position tracking (and our fairness/LOS) is untouched.
 try {
-  const _write = bot._client.write.bind(bot._client)
+  const _send = bot._client.write.bind(bot._client)
+  const NOTHING_SEEN = { offset: 0, acknowledged: Buffer.alloc(3), checksum: 0 }
+  const _write = (name, data) => {
+    if (name === 'message_acknowledgement') return
+    if (name === 'chat_message' || name === 'chat_command_signed') Object.assign(data, NOTHING_SEEN)
+    _send(name, data)
+    if (name === 'position' || name === 'position_look') _send('tick_end', {})
+  }
   let lastPos = 0, posTimer = null
   bot._client.write = (name, data) => {
     if (name === 'position' || name === 'position_look' || name === 'look') {
@@ -72,6 +85,14 @@ try {
   }
 } catch (e) { console.log('[bot] connection hardening skipped:', e.message) }
 
+const PACK_ACCEPTED = 3
+const PACK_LOADED = 0
+bot.on('resourcePack', (url, uuid) => {
+  for (const result of [PACK_ACCEPTED, PACK_LOADED]) {
+    bot._client.write('resource_pack_receive', { uuid: String(uuid), result })
+  }
+})
+
 bot.loadPlugin(pathfinder)
 bot.loadPlugin(collectBlock)
 bot.loadPlugin(armorManager)   // auto-equip best armor (freebie for the survival ramp; no-op on Peaceful)
@@ -80,6 +101,7 @@ let mcData = null
 let ready = false
 const navPlaced = []   // blocks the pathfinder placed as scaffolding, awaiting /tidy cleanup
 let considerateMoves = null    // default no-dig profile (protects builds + terrain)
+let minerMoves = null
 let forestryMoves = null       // lumberjack profile: may break ONLY leaves+logs (built at spawn)
 
 // ---- collectBlock cage (07-20): mineflayer-collectblock's collect() installs ITS OWN default
@@ -125,6 +147,7 @@ bot.once('spawn', () => {
                                   // landscape (no tunneling shortcuts). NB: collectBlock swaps in
                                   // its own dig-legs — collectSafely() cages that (07-20).
   moves.maxDropDown = 3           // don't fling off tall ledges en route
+  moves.infiniteLiquidDropdownDistance = false
   moves.liquidCost = 15           // (07-14, after drowning in a decorative POND mid-sheep-drive:
                                   // dry detours beat swims whenever one exists; swimming stays
                                   // legal for genuine crossings — the helmsman's water-suite design)
@@ -163,6 +186,13 @@ bot.once('spawn', () => {
     cantBreak.add(blk.id)
   }
   forestryMoves.blocksCantBreak = cantBreak
+  minerMoves = new Movements(bot)
+  minerMoves.maxDropDown = 3
+  minerMoves.allow1by1towers = false
+  minerMoves.scafoldingBlocks = []
+  minerMoves.blocksCantBreak = new Set(mcData.blocksArray
+    .filter(blk => !/^(stone|deepslate|granite|diorite|andesite|tuff|calcite|dirt|gravel|.*_ore)$/.test(blk.name))
+    .map(blk => blk.id))
   addDoors(forestryMoves)                      // lumberjack legs get the same door manners
 
   // ---- litter tracking: record blocks the PATHFINDER places (scaffolding) so /tidy can reclaim
@@ -182,6 +212,8 @@ bot.once('spawn', () => {
     return result
   }
 
+  const fastestTool = bot.pathfinder.bestHarvestTool
+  bot.pathfinder.bestHarvestTool = block => (block.material || '').includes('mineable/pickaxe') ? toolFor(block.name) : fastestTool(block)
   ready = true
   startReflexes()                     // start the always-on reflex loop (unstuck, +survival reflexes later)
   console.log(`[bot] spawned as ${USERNAME} on ${bot.version} at`, vecStr(bot.entity.position))
@@ -246,7 +278,7 @@ bot.once('spawn', () => {
     bot.on('breath', () => {
       try {
         const o2 = bot.oxygenLevel
-        if (typeof o2 !== 'number' || o2 < 0 || o2 > 12) return    // ignore junk (-1) + healthy readings
+        if (typeof o2 !== 'number' || o2 < -2 || o2 > 12) return
         const ws = waterState(bot)
         if (!ws || !ws.submerged) return                           // not actually underwater → no alarm
         if (Date.now() - lastDrownEvt < 3000) return               // throttle the spam
@@ -257,10 +289,7 @@ bot.once('spawn', () => {
         if (o2 <= 8) {
           try { bot.stopDigging() } catch (e) {}
           try { bot.pathfinder.setGoal(null) } catch (e) {}
-          try {
-            bot.setControlState('jump', true)
-            setTimeout(() => { try { bot.setControlState('jump', false) } catch (e) {} }, 4000)
-          } catch (e) {}
+          surface().catch(e => console.log('[reflex] surfacing failed: ' + e.message))
           emitEvent('drowning', 'drown reflex: dig aborted, swimming up', {})
         }
       } catch (e) {}
@@ -346,8 +375,15 @@ function pushChat(from, message, kind) {
   console.log(`[chat] <${from}> ${message}`)
   ssePush({ ch: 'chat', id: chatSeq, from, msg: message, kind })
 }
-bot.on('chat', (username, message) => { if (username !== USERNAME) pushChat(username, message, 'chat') })
-bot.on('whisper', (username, message) => pushChat(username, message, 'whisper'))
+bot.on('messagestr', (text, position) => {
+  if (position === 'game_info' || !text.trim()) return
+  const said = text.match(/^<([^>]+)>\s*([\s\S]*)$/)
+  const whispered = text.match(/^\[(\S+) -> me\]\s*([\s\S]*)$/) || text.match(/^(\S+) whispers to you: ([\s\S]*)$/)
+  if (said && said[1] === USERNAME) return
+  if (whispered) pushChat(whispered[1], whispered[2], 'whisper')
+  else if (said) pushChat(said[1], said[2], 'chat')
+  else pushChat('server', text, 'system')
+})
 
 // ---- helpers ----
 const vecStr = (v) => v ? `(${v.x.toFixed(1)}, ${v.y.toFixed(1)}, ${v.z.toFixed(1)})` : null
@@ -541,7 +577,7 @@ reflexes.push({
       try {
         for (const e of Object.values(bot.entities)) {
           if (!e || e === bot.entity || !e.position) continue
-          const nm = String(e.name || e.mobType || '').toLowerCase()
+          const nm = String(e.name || e.displayName || '').toLowerCase()
           if (!HOSTILE_NAMES.has(nm)) continue
           const d = e.position.distanceTo(pos)
           if (d <= 16) { snap.hostiles.add(e.id); if (!nearest || d < nearest.d) nearest = { e, d, nm } }
@@ -591,6 +627,7 @@ const jobs = (() => {
     // progress stores the note SILENTLY (poll /job for it) — it does NOT flood the event stream
     job.progress = (msg) => { job.note = msg }
     registry.set(job.id, job)
+    for (const [id, j] of registry) if (registry.size > 8 && j.status !== 'running') registry.delete(id)
     // fire-and-forget: do NOT await, so the HTTP handler returns immediately
     Promise.resolve()
       .then(() => fn(job))
@@ -603,7 +640,8 @@ const jobs = (() => {
   function list() {
     return Array.from(registry.values()).map(j => ({ id: j.id, name: j.name, status: j.status, note: j.note, cancelled: j.cancelled }))
   }
-  return { start, get, list, stop, stopAll }
+  const busy = () => [...registry.values()].some(j => j.status === 'running')
+  return { start, get, list, stop, stopAll, busy }
 })()
 
 // ---- MEMORY: waypoints (persisted to ./waypoints.json) + journal (journal.md) ----
@@ -944,20 +982,25 @@ function touchesFill(p, fill) {
 }
 // line of sight via a cheap ray-march from the bot's eye to the block centre
 function canSeeBlock(p, maxDist) {
-  if (!isExposed(p)) return false                 // entombed in solid rock -> unseeable
   const eye = bot.entity.position.offset(0, 1.62, 0)
-  const target = new Vec3(p.x + 0.5, p.y + 0.5, p.z + 0.5)
+  const centre = new Vec3(p.x + 0.5, p.y + 0.5, p.z + 0.5)
+  if (centre.distanceTo(eye) > maxDist) return false
+  for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+    const face = centre.offset(dx * 0.52, dy * 0.52, dz * 0.52)
+    if ((eye.x - face.x) * dx + (eye.y - face.y) * dy + (eye.z - face.z) * dz <= 0) continue
+    if (blockTransparent(bot.blockAt(new Vec3(p.x + dx, p.y + dy, p.z + dz))) && rayReaches(eye, face, p)) return true
+  }
+  return false
+}
+function rayReaches(eye, target, p) {
   const delta = target.minus(eye)
-  const dist = delta.norm()
-  if (dist > maxDist || dist < 1e-6) return dist <= maxDist
-  const dir = delta.scaled(1 / dist)
-  const steps = Math.ceil(dist * 4)               // sample ~every 0.25 blocks
+  const steps = Math.ceil(delta.norm() * 4)
   for (let s = 1; s < steps; s++) {
-    const q = eye.plus(dir.scaled((s / steps) * dist))
+    const q = eye.plus(delta.scaled(s / steps))
     const bx = Math.floor(q.x), by = Math.floor(q.y), bz = Math.floor(q.z)
-    if (bx === p.x && by === p.y && bz === p.z) return true       // reached the target cell
+    if (bx === p.x && by === p.y && bz === p.z) return true
     const b = bot.blockAt(new Vec3(bx, by, bz))
-    if (b && b.boundingBox === 'block' && !blockTransparent(b)) return false   // occluded
+    if (b && b.boundingBox === 'block' && !blockTransparent(b)) return false
   }
   return true
 }
@@ -980,14 +1023,28 @@ function nearestVisible(ids, maxDist) {
 // view and rounding this pocket's corners. Still fair: isExposed rejects ore sealed in solid rock.
 // Each hit carries inSight = does a direct ray reach it now (the confident subset), so a caller
 // can keep the two tiers honestly distinct. Nearest-first (findBlocks order).
+function inFront (p) {
+  const dx = p.x + 0.5 - bot.entity.position.x
+  const dz = p.z + 0.5 - bot.entity.position.z
+  return Math.hypot(dx, dz) < 1.5 || -Math.sin(bot.entity.yaw) * dx - Math.cos(bot.entity.yaw) * dz >= 0
+}
+async function lookBothWays (look, enough) {
+  const first = look()
+  const walking = ['forward', 'back', 'left', 'right'].some(key => bot.getControlState(key))
+  if (enough(first) || walking || jobs.busy() || bot.pathfinder.isMoving() || bot.targetDigBlock) return first
+  await bot.look(bot.entity.yaw + Math.PI, 0, true)
+  await bot.waitForTicks(2)
+  return first.concat(look())
+}
 function findExposed(ids, maxDist, count) {
   const here = bot.entity.position
-  const cands = bot.findBlocks({ matching: ids, maxDistance: maxDist, count: 512 })
+  const cands = bot.findBlocks({ matching: ids, maxDistance: maxDist, count: 6000 })
   const fill = airFlood({ radius: Math.min(maxDist + 2, 34), cap: 12000 })   // MY connected air (07-12 fix)
   const out = []
   for (const p of cands) {
     if (!touchesFill(p, fill)) continue        // faces someone else's air = sealed from me = unknowable
-    out.push({ pos: p, dist: here.distanceTo(p), inSight: canSeeBlock(p, maxDist) })
+    if (!inFront(p) || !canSeeBlock(p, maxDist)) continue
+    out.push({ pos: p, dist: here.distanceTo(p), inSight: true })
     if (out.length >= count) break
   }
   return out
@@ -1352,7 +1409,8 @@ bot.once('spawn', () => {
           const open = fresh && fresh.getProperties && (fresh.getProperties() || {}).open
           const key = block.position.toString()
           const idx = PENDING_DOORS.findIndex(d => d.key === key)
-          if (open && idx < 0) PENDING_DOORS.push({ key, pos: block.position.clone(), t: Date.now(), warned: false })
+          if (open && idx >= 0) PENDING_DOORS.splice(idx, 1)
+          if (open) PENDING_DOORS.push({ key, pos: block.position.clone(), t: Date.now(), warned: false })
           else if (!open && idx >= 0) { PENDING_DOORS.splice(idx, 1); console.log('[bot] manners: closed behind me at ' + key) }
         } catch (e) {}
       }
@@ -1366,20 +1424,21 @@ setInterval(() => {
     const me = bot.entity.position
     for (let i = PENDING_DOORS.length - 1; i >= 0; i--) {
       const d = PENDING_DOORS[i]
-      if (Date.now() - d.t < 1500) continue                       // let me actually walk through first
       const dist = me.distanceTo(d.pos.offset(0.5, 0.5, 0.5))
       const approaching = d.lastDist !== undefined && dist < d.lastDist - 0.05
       d.lastDist = dist
-      if (dist <= 2.5 || approaching) continue                    // in the doorway OR walking toward it —
+      if (dist < 0.9) d.crossed = true
+      if (dist <= (d.crossed ? 1.5 : 2.5) || approaching || (!d.crossed && Date.now() - d.t < 1500)) continue
                                                                   // never slam a door in my own face
       const b = bot.blockAt(d.pos)
       if (!isManneredDoor(b) || !(b.getProperties() || {}).open) { PENDING_DOORS.splice(i, 1); continue }
-      if (dist < 4.5) { bot.activateBlock(b).catch(() => {}) }    // wrapped call — its post-read cleans the list
+      if (Date.now() - (d.tried || 0) < 800) continue
+      if (dist < 4.5) { d.tried = Date.now(); bot.activateBlock(b).catch(() => {}) }    // wrapped call — its post-read cleans the list
       else if (!d.warned) { d.warned = true; emitEvent('manners', 'door left OPEN at ' + d.key + ' — out of reach, pilot decide') }
       else if (Date.now() - d.t > 60000) PENDING_DOORS.splice(i, 1)
     }
   } catch (e) {}
-}, 400)
+}, 100)
 let changeBuf = []
 let lastChangeEmit = 0
 bot.on('blockUpdate', (oldB, newB) => {
@@ -1443,6 +1502,239 @@ setInterval(() => {
     for (let dx = -3; dx <= 3; dx++) for (let dz = -3; dz <= 3; dz++) for (let dy = -1; dy <= 2; dy++) markSeen(o.x + dx, o.y + dy, o.z + dz)
   } catch (e) {}
 }, 2000)
+const BAD_FOOD = /rotten_flesh|spider_eye|poisonous|pufferfish|suspicious|golden|chorus|^chicken$/
+const autoEat = { name: 'eat', on: true }
+reflexes.push(autoEat)
+let meal = null
+let lastApple = 0
+function wantsMeal () {
+  if (!ready || meal || !autoEat.on || bot.currentWindow || bot.health <= 0) return null
+  const apple = bot.health <= 6 && Date.now() - lastApple > 15000 && bot.inventory.items().find(i => i.name === 'golden_apple')
+  if (apple) return apple
+  if (bot.food > 14 && !(bot.health < 18 && bot.food < 18)) return null
+  return everydayFood()
+}
+function everydayFood () {
+  const foods = (mcData && mcData.foods) || {}
+  const bag = bot.inventory.items().filter(i => foods[i.type])
+  const raw = /^(beef|mutton|porkchop|chicken|rabbit|cod|salmon|potato)$/
+  const good = bag.filter(i => !BAD_FOOD.test(i.name) && (bot.food <= 8 || !raw.test(i.name)))
+    .sort((a, b) => foods[b.type].foodPoints - foods[a.type].foodPoints)[0]
+  return good || bag.find(i => i.name === 'golden_carrot') || (bot.food <= 15 && bag.find(i => i.name === 'rotten_flesh')) || null
+}
+async function drink (bottle) {
+  safeStop()
+  await plainEquip(bottle, 'hand')
+  await bot.waitForTicks(3)
+  bot.activateItem()
+  for (let t = 0; t < 50 && bot.heldItem && bot.heldItem.name === bottle.name; t++) await bot.waitForTicks(1)
+  bot.deactivateItem()
+  if (bot.heldItem && bot.heldItem.name === bottle.name) throw new Error(`still holding the ${bottle.name}, it was not drunk`)
+}
+async function swallow (food) {
+  if (/^(potion|ominous_bottle|milk_bucket)$/.test(food.name)) return drink(food)
+  await plainEquip(food, 'hand')
+  if (food.name === 'golden_apple') lastApple = Date.now()
+  try {
+    await bot.consume()
+  } catch (e) {
+    if (!/full/i.test(e.message) || !/golden_apple|chorus_fruit/.test(food.name)) throw e
+    bot.activateItem()
+    await new Promise(resolve => setTimeout(resolve, 2100))
+    try { bot.deactivateItem() } catch (e2) {}
+  }
+}
+async function eatMeal (food) {
+  const held = bot.heldItem && bot.heldItem.type
+  try {
+    await swallow(food)
+    emitEvent('ate', `${food.name}, food ${bot.food}`)
+  } catch (e) {
+    console.log(`[eat] ${e.message}`)
+  }
+  const tool = held != null && bot.inventory.items().find(i => i.type === held)
+  if (tool) { try { await plainEquip(tool, 'hand') } catch (e) {} }
+}
+async function mealBreak () {
+  const food = wantsMeal()
+  if (food) meal = eatMeal(food).finally(() => { meal = null })
+  if (meal) await meal
+}
+let plainEquip = null
+bot.once('spawn', () => {
+  const plainDig = bot.dig
+  plainEquip = bot.equip
+  bot.dig = async (...args) => { await mealBreak(); return plainDig(...args) }
+  bot.activateEntity = async (entity) => {
+    const position = entity.position.offset(0, (entity.height || 1) * 0.6, 0)
+    await bot.lookAt(position, true)
+    await bot.activateEntityAt(entity, position)
+  }
+  const { materials } = bot.registry
+  materials.incorrect_for_wooden_tool = materials['mineable/pickaxe']
+  bot.equip = async (item, destination) => {
+    if (meal) await meal
+    const type = item && typeof item === 'object' ? item.type : item
+    if (destination && destination !== 'hand') return plainEquip(item, destination)
+    if (bot.heldItem && bot.heldItem.type === type && (typeof item !== 'object' || bot.heldItem.slot === item.slot)) return
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fresh = bot.inventory.items().find(i => i.type === type)
+      if (!fresh) throw new Error(`the ${(item && item.name) || type} left the inventory`)
+      await plainEquip(attempt === 0 ? item : fresh, 'hand')
+      await bot.waitForTicks(3)
+      if (bot.heldItem && bot.heldItem.type === type) return
+    }
+    throw new Error(`could not hold ${(item && item.name) || type}`)
+  }
+  setInterval(() => {
+    const fighting = Object.values(bot.entities).some(e => e.position && ['hostile', 'creeper', 'heavy'].includes(mobClass(e)) && e.position.distanceTo(bot.entity.position) < 6)
+    if (!bot.targetDigBlock && !fighting) mealBreak()
+  }, 2000)
+})
+let doorwatch = null
+const spot = text => (text || '').split(',').map(Number)
+const SELF_CLOSING_DOORS = (process.env.SELF_CLOSING_DOORS || '').split(';').filter(Boolean).map(spot)
+setInterval(async () => {
+  if (!ready || !bot.entity || bot.currentWindow || bot.targetDigBlock || bot.pathfinder.isMoving()) return
+  const here = bot.entity.position
+  const settled = doorwatch && here.distanceTo(doorwatch) < 0.1
+  doorwatch = here.clone()
+  if (!settled) return
+  const { Vec3 } = require('vec3')
+  for (const [x, y, z] of SELF_CLOSING_DOORS) {
+    const middle = new Vec3(x + 0.5, y + 0.5, z + 0.5)
+    const away = bot.entity.position.distanceTo(middle)
+    const door = away < 4 && away > 1.3 && bot.blockAt(new Vec3(x, y, z))
+    if (!door || !door.name.endsWith('_door') || !door.getProperties().open || !canSeeBlock({ x, y, z }, 6)) continue
+    try { await bot.activateBlock(door) } catch (e) {}
+  }
+}, 3000)
+const creeperReflex = { name: 'creeper', on: true }
+reflexes.push(creeperReflex)
+let creeperDuel = false
+const SWING_MS = 640
+const SHIELD_BY_MS = 1000
+function creeperAtHand () {
+  const eye = bot.entity.position.offset(0, 1.62, 0)
+  return Object.values(bot.entities)
+    .filter(e => e.name === 'creeper' && e.position && e.position.distanceTo(bot.entity.position) < 5)
+    .filter(e => losClear(eye, e.position.offset(0, 1.2, 0)))
+    .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+}
+async function duelCreeper (creeper) {
+  creeperDuel = true
+  let litAt = 0, swungAt = 0, swings = 0, shielded = false
+  const shield = up => {
+    if (up === shielded) return
+    shielded = up
+    if (up) bot.activateItem(true)
+    else bot.deactivateItem()
+  }
+  try {
+    safeStop()
+    const sword = bestSword()
+    if (sword) await bot.equip(sword, 'hand')
+    const until = Date.now() + 9000
+    while (Date.now() < until && bot.entities[creeper.id] && bot.health > 0) {
+      const dist = creeper.position.distanceTo(bot.entity.position)
+      if (dist > 7) break
+      const lit = creeper.metadata && creeper.metadata[16] === 1
+      litAt = lit ? litAt || Date.now() : 0
+      const closing = lit && Date.now() - litAt > SHIELD_BY_MS
+      await bot.lookAt(creeper.position.offset(0, 1.2, 0), true)
+      if (!closing && dist < 3.4 && Date.now() - swungAt > SWING_MS) {
+        shield(false)
+        bot.attack(creeper)
+        swungAt = Date.now()
+        swings++
+      } else if (closing) shield(true)
+      await bot.waitForTicks(1)
+    }
+    emitEvent('combat', `creeper ${bot.entities[creeper.id] ? 'still near' : 'gone'} after ${swings} swings, HP ${Math.round(bot.health)}`)
+  } catch (e) {
+    console.log(`[creeper] ${e.message}`)
+  } finally {
+    shield(false)
+    creeperDuel = false
+  }
+}
+setInterval(() => {
+  if (!ready || !creeperReflex.on || creeperDuel || bot.health <= 0) return
+  const creeper = creeperAtHand()
+  if (creeper) duelCreeper(creeper)
+}, 150)
+const LOOSE = /gravel$|sand$|concrete_powder$/
+let unburying = false
+setInterval(async () => {
+  if (unburying || !bot.entity || !(bot.health > 0)) return
+  const over = () => {
+    const at = bot.entity.position
+    return [1.6, 0.5].map(dy => bot.blockAt(at.offset(0, dy, 0).floored())).find(b => b && LOOSE.test(b.name))
+  }
+  if (!over()) return
+  unburying = true
+  let dug = 0
+  try { jobs.stopAll() } catch (e) {}
+  safeStop()
+  for (let tries = 0; tries < 30 && bot.health > 0; tries++) {
+    const block = over()
+    if (!block) break
+    try {
+      try { bot.stopDigging() } catch (e) {}
+      await equipPickFor(block.name)
+      await Promise.race([bot.dig(block, true), new Promise(resolve => setTimeout(resolve, 2500))])
+      dug++
+    } catch (e) {}
+    await bot.waitForTicks(2)
+  }
+  unburying = false
+  emitEvent('reflex', `dug ${dug} loose blocks off my head`)
+}, 200)
+const HOME_COMMAND = process.env.HOME_COMMAND || ''
+const ESCAPE_COMMAND = process.env.ESCAPE_COMMAND || ''
+reflexes.push({ name: 'bail', on: !!HOME_COMMAND })
+let bails = 0
+let bailedAt = 0
+const wounds = []
+let scorchedAt = 0
+let priorHealth = 20
+const BAIL_HEALTH = 9
+let burstLimit = 14
+const HOME_WATER = process.env.HOME_WATER ? new (require('vec3').Vec3)(...spot(process.env.HOME_WATER)) : null
+bot.on('health', async () => {
+  const lost = priorHealth - bot.health
+  priorHealth = bot.health
+  const struck = lastAttrib && Date.now() - lastAttrib.t < 1500
+  const attacked = struck && lastAttrib.entity && lastAttrib.entity.isValid && lastAttrib.entity.position.distanceTo(bot.entity.position) < 20
+  if (lost > 0 && !struck && bot.food > 0) scorchedAt = Date.now()
+  if (lost > 0) wounds.push({ lost, t: Date.now() })
+  while (wounds.length && Date.now() - wounds[0].t > 4000) wounds.shift()
+  const burst = wounds.reduce((sum, w) => sum + w.lost, 0)
+  const limit = burst >= 6 ? burstLimit : BAIL_HEALTH
+  if (bot.health <= 0 || bot.health > limit || Date.now() - bailedAt < 8000) return
+  if (!reflexes.find(r => r.name === 'bail').on) return
+  const home = HOME_WATER && bot.game.dimension === 'overworld' && bot.entity.position.distanceTo(HOME_WATER) < 14
+  if (home && !isBurning()) {
+    if (!attacked || !ESCAPE_COMMAND) return
+    bailedAt = Date.now()
+    bails++
+    emitEvent('bail', `HP ${bot.health.toFixed(1)}, attacked at home, getting out`)
+    bot.chat(ESCAPE_COMMAND)
+    safeStop()
+    return
+  }
+  bailedAt = Date.now()
+  bails++
+  emitEvent('bail', `HP ${bot.health.toFixed(1)}, going home`)
+  bot.chat(HOME_COMMAND)
+  try { stopFollow() } catch (e) {}
+  safeStop()
+  jobs.stopAll()
+  if (!HOME_WATER || (Date.now() - scorchedAt > 6000 && !isBurning())) return
+  await new Promise(r => setTimeout(r, 900))
+  bot.pathfinder.goto(new goals.GoalBlock(HOME_WATER.x, HOME_WATER.y, HOME_WATER.z)).catch(() => {})
+})
+const isBurning = () => !!((bot.entity.metadata?.[0] ?? 0) & 1) || Date.now() - scorchedAt < 1500
 bot.on('health', async () => {
   try {
     if (bot.health < lastHp - 0.5) {
@@ -1524,12 +1816,21 @@ bot.on('death', () => {
 // Doctrine constants: creepers are FLED never fought; players are NEVER weapons targets (debug window
 // lets the watcher SCORE a charging player, narrate-only, so the math is testable on Peaceful).
 const PROVOKABLE = new Set(['enderman', 'zombified_piglin', 'piglin', 'bee', 'wolf', 'polar_bear', 'llama', 'trader_llama', 'iron_golem', 'goat', 'panda'])
+const openSky = () => {
+  const at = bot.entity.position.floored()
+  const top = bot.game.minY + bot.game.height
+  for (const p = at.offset(0, 2, 0); p.y < top; p.y++) {
+    if (bot.blockAt(p)?.boundingBox === 'block') return false
+  }
+  return true
+}
+const FILLER = ['cobbled_deepslate', 'cobblestone', 'netherrack', 'blackstone', 'dirt', 'andesite', 'granite', 'diorite', 'tuff', 'deepslate', 'basalt', 'smooth_basalt', 'soul_soil', 'end_stone']
 // HEAVY MELEE (07-16, death #2 at the mansion: a vindicator hit 8.6 THROUGH full iron — 20→11→2.4
 // in two swings, and the flee fired at the old HP<8 tripwire, which against that math is already
 // posthumous). The reflex NEVER stands and trades with these — it kites like a creeper. Killing
 // them is deliberate work: pilot's bow, the helmsman's blade, a chokepoint. Survival is the
 // reflex's job, not victory.
-const HEAVY_MELEE = new Set(['vindicator', 'ravager', 'piglin_brute', 'wither_skeleton'])
+const HEAVY_MELEE = new Set(['vindicator', 'ravager', 'piglin_brute'])
 // STANCES (07-17, the helmsman's ask after the deep-cave crawl: "acquire target at distance,
 // draw bow and fire" didn't exist — the reflex stared at standoff skeletons sword-in-hand — and
 // the pilot needs postures to set strategy with, not one hardcoded doctrine). A stance is DATA
@@ -1540,17 +1841,28 @@ const STANCES = {
   vanguard: { fleeDist: 12, bowBand: [10, 24], chase: true,  engage: 'closers',   note: 'clear the room: run melee targets down, bow only the far ones' },
   sentinel: { fleeDist: 16, bowBand: [7, 24],  chase: false, engage: 'confirmed', note: 'work detail: ignore posturing, fight only what actually hits me' }
 }
-let stance = 'guard'
+let stance = 'sentinel'
 // One full bow cycle at a live target: equip, chest+holdover aim, full 1150ms draw, re-aim, loose.
 // Factored from /shoot so the reflex and the verb fire the same arrow. Returns false if no bow/arrows.
+function bestSword () {
+  const tiers = ['wooden', 'golden', 'stone', 'copper', 'iron', 'diamond', 'netherite']
+  const sharp = i => ((i.enchants || []).find(e => e.name === 'sharpness') || { lvl: 0 }).lvl
+  const worth = i => tiers.indexOf(i.name.replace('_sword', '')) * 2 + sharp(i)
+  return bot.inventory.items().filter(i => i.name.endsWith('_sword')).sort((a, b) => worth(b) - worth(a))[0]
+}
+function bestBow () {
+  const power = b => ((b.enchants || []).find(e => e.name === 'power') || { lvl: 0 }).lvl
+  return bot.inventory.items().filter(i => i.name === 'bow')
+    .sort((a, b) => power(b) - power(a) || (b.enchants || []).length - (a.enchants || []).length)[0]
+}
 async function drawAndLoose (target) {
-  const bow = bot.inventory.items().find(i => i.name === 'bow')
+  const bow = bestBow()
   if (!bow || !bot.inventory.items().some(i => i.name === 'arrow')) return false
   // NO LOS, NO LOOSE (07-17, ten arrows into a wall: a skeleton in a sealed neighbor pocket was
   // PERCEPTIBLE by connected air — fair for awareness, like hearing — but the reflex treated
   // "perceptible" as "shootable". A firing solution needs an actual clear eye-ray.)
   if (!losClear(bot.entity.position.offset(0, 1.62, 0), target.position.offset(0, 1.0, 0))) return false
-  const alreadyHeld = bot.heldItem && bot.heldItem.name === 'bow'
+  const alreadyHeld = bot.heldItem && bot.heldItem.slot === bow.slot
   await bot.equip(bow, 'hand')
   if (!alreadyHeld) await bot.waitForTicks(4)
   const dist = target.position.distanceTo(bot.entity.position)
@@ -1568,8 +1880,11 @@ async function drawAndLoose (target) {
 const AGGRO_CONFIRMED = new Map()          // entityId -> {name, t} — fed by damage attribution
 let threatDebugUntil = 0                   // /threatdebug window: score players, narrate only
 let lastHit = { dmg: 0, t: 0 }             // last hit taken (size + when) — scales the disengage tripwire while FRESH
+const SPARED = new Set(['zombie_villager'])
 function mobClass (e) {
   if (!e || !e.name) return 'other'
+  if (SPARED.has(e.name)) return 'passive'
+  if (e.name === 'strider') return 'passive'
   if (e.type === 'player' || (bot.players && Object.values(bot.players).some(p => p.entity === e))) return 'player'
   if (e.name === 'creeper') return 'creeper'
   if (HEAVY_MELEE.has(e.name)) return 'heavy'
@@ -1660,6 +1975,7 @@ reflexes.unshift({
   // SHUFFLED IN PLACE while a same-speed drowned ate it 1.4 at a time. A flee is set ONCE, held
   // 6s, and RUN at a sprint; re-entries bounce off the latch instead of resetting the goal.)
   fleeFrom (bot, threatPos, why, klass = 'discretionary') {
+    if (creeperDuel) return
     const now = Date.now()
     // PILOT LANE (07-21): discretionary flees defer to a held lane; interrupts pass the
     // soft lane only; emergencies (creeper fuse, HP-critical) always own the legs.
@@ -1791,15 +2107,19 @@ reflexes.unshift({
         this._hist.set(e.id, h)
         // sentinel stance: posturing doesn't count — only confirmed attackers score (creeper
         // proximity still does: fleeing a lit fuse is survival, not engagement)
-        const closerAggro = STANCES[stance].engage === 'confirmed' ? false : h.closes >= 3
-        const aggro = !!confirmed || closerAggro || (cls === 'creeper' && dist < 8)
-        if (aggro && (!best || dist < best.dist)) best = { e, cls, dist, confirmed: !!confirmed }
+        const inMyFace = cls === 'hostile' && dist < (e.name === 'witch' ? 8 : 3.5) && losClear(here.offset(0, 1.62, 0), e.position.offset(0, 1.4, 0))
+        const closerAggro = inMyFace || (STANCES[stance].engage === 'confirmed' ? false : h.closes >= 3)
+        const creeperSeesMe = cls === 'creeper' && losClear(here.offset(0, 1.62, 0), e.position.offset(0, 1.4, 0))
+        const aggro = cls === 'creeper' ? creeperSeesMe && (closerAggro || dist < 8) : !!confirmed || closerAggro
+        const rank = e.name === 'witch' ? dist - 8 : dist
+        if (aggro && (!best || rank < best.rank)) best = { e, cls, dist, rank, confirmed: !!confirmed }
       }
       this._threat = best
       return !!best
     } catch (e) { return false }
   },
   async act (bot) {
+    if (creeperDuel) return
     const t = this._threat
     if (!t || !t.e || !bot.entities[t.e.id]) return
     if (Date.now() < this._fleeUntil) return              // mid-flee: legs are busy, no melee, no goal resets
@@ -1833,13 +2153,20 @@ reflexes.unshift({
     // settled with the helmsman 07-15: nobody blocks the arrow, you walk shield-up while threatened;
     // posture decisions are slow decisions, so the 300ms reflex holds it, not the pilot),
     // then timed charged swings — shield must DROP for the swing window (Java can't do both).
-    const sword = bot.inventory.items().find(i => /_sword$/.test(i.name))
+    const sword = bestSword()
+    if (sword && inView(t.e)) {
+      const bout = await fenceFight([t.e.name], 8, 7, sword)
+      if (bout.swings) {
+        emitEvent('combat', `fenced ${t.e.name}: ${bout.swings} swings, ${bout.down} down, HP ${bout.health}`)
+        return
+      }
+    }
     const hasShield = () => { const s = bot.inventory.slots[45]; return s && s.name === 'shield' }
     const guardUp = () => { if (!this._guarding && hasShield()) { try { bot.activateItem(true); this._guarding = true } catch (e) {} } }
     const guardDown = () => { if (this._guarding) { try { bot.deactivateItem() } catch (e) {} ; this._guarding = false } }
     const t0 = Date.now()
     try {
-      while (this.on && bot.entities[t.e.id] && Date.now() - t0 < 10000) {
+      while (this.on && !creeperDuel && bot.entities[t.e.id] && Date.now() - t0 < 10000) {
         // ADAPTIVE disengage (death #2 lesson): the tripwire scales to the last hit taken while
         // it's FRESH (20s) — after a 1.4 drowned it sits at the old 8; after an 8.6 vindicator it
         // becomes "any hit landed = disengage NOW", because two more of those is a corpse. Stale
@@ -1866,7 +2193,7 @@ reflexes.unshift({
           return entityEngageable(e2)   // the mansion lesson: the pack counts only what can reach me
         })
         const pack = packList.length
-        if (pack >= 3) {
+        if (pack >= (bot.health >= 12 ? 6 : 3)) {
           // VANGUARD COMMITS (07-21, death #8: four zombies at 0.7 a bite outlasted a reflex
           // that kept choosing withdrawals it couldn't execute in a corridor. A light-only pack
           // in room-clearing stance is sword work, not a rout — stand and swing. A heavy or a
@@ -1904,7 +2231,8 @@ reflexes.unshift({
             guardDown()                                       // both hands on the bow
             try { if (await drawAndLoose(t.e)) { await new Promise(r => setTimeout(r, 200)); continue } } catch (e) {}
           }
-          if (s.chase) {                                      // vanguard: run it down
+          const shooter = t.e.name === 'witch' || /^(skeleton|stray|bogged|parched|blaze)$/.test(t.e.name)
+          if (s.chase || (shooter && d < 12 && bot.health >= 10)) {
             if (laneBlocks('discretionary')) { laneNarrate('chase'); await new Promise(r => setTimeout(r, 500)); continue }
             try { bot.pathfinder.setGoal(new goals.GoalNear(t.e.position.x, t.e.position.y, t.e.position.z, 2)) } catch (e) {}
             await new Promise(r => setTimeout(r, 500))
@@ -1920,7 +2248,7 @@ reflexes.unshift({
           await new Promise(r => setTimeout(r, 250))
           continue
         }
-        if (s.chase) { try { bot.pathfinder.setGoal(null) } catch (e) {} }  // in reach — legs off, sword out
+        if (bot.pathfinder.isMoving()) { try { bot.pathfinder.setGoal(null) } catch (e) {} }  // in reach — legs off, sword out
         try {
           if (sword && (!bot.heldItem || bot.heldItem.name !== sword.name)) { await bot.equip(sword, 'hand'); await bot.waitForTicks(13) }
           guardDown()                                         // the swing window — shield drops...
@@ -1940,9 +2268,7 @@ reflexes.unshift({
     // The moment the hand is free is the moment to eat — before the next wave claims it.)
     if (bot.food <= 14) {
       try {
-        const foods = (mcData && mcData.foods) || {}
-        const bite = bot.inventory.items().filter(i => foods[i.type] && i.name !== 'golden_apple')
-          .sort((a, b) => (foods[b.type].foodPoints || 0) - (foods[a.type].foodPoints || 0))[0]
+        const bite = everydayFood()
         if (bite) {
           const prevHeld = bot.heldItem
           await bot.equip(bite, 'hand')
@@ -1958,19 +2284,31 @@ reflexes.unshift({
 // time — the pathfinder's plan-time safety cannot see a moving hazard, and the flee latch sprints
 // a committed vector. Body-level veto, priority ABOVE combat: burns kill faster than brawls.
 // Any exposed lava in the near shell = kill goal + controls NOW, back away, tell the pilot.)
+const effectName = e => (Object.values(mcData.effectsByName).find(k => k.id === e.id) || {}).name || String(e.id)
+const activeEffects = () => Object.values(bot.entity.effects || {}).map(effectName)
+const fireproof = () => activeEffects().includes('FireResistance')
 reflexes.unshift({
   name: 'lava_watch', on: true, active: false, _coolUntil: 0, _hit: null,
   check (bot) {
-    if (Date.now() < this._coolUntil) return false
+    if (Date.now() < this._coolUntil || fireproof()) return false
     try {
       const p = bot.entity.position.floored()
       const V = require('vec3').Vec3
+      const hits = []
       for (let dx = -2; dx <= 2; dx++) for (let dy = -1; dy <= 2; dy++) for (let dz = -2; dz <= 2; dz++) {
         const b = bot.blockAt(new V(p.x + dx, p.y + dy, p.z + dz))
         if (b && b.name === 'lava') {
-          this._hit = { dx, dz, d: Math.abs(dx) + Math.abs(dz), dir: compass(dx, dz) || 'UNDER ME' }
-          return true
+          hits.push({ dx, dz, d: Math.abs(dx) + Math.abs(dz), dir: compass(dx, dz) || 'UNDER ME', key: `${p.x + dx},${p.y + dy},${p.z + dz}` })
         }
+      }
+      const standing = !bot.pathfinder.isMoving() && this._stood && p.equals(this._stood)
+      const known = this._known
+      this._stood = p
+      this._known = new Set(hits.map(h => h.key))
+      const live = standing && !bot.entity.isInLava ? hits.filter(h => !known.has(h.key)) : hits
+      if (live.length) {
+        this._hit = live[0]
+        return true
       }
     } catch (e) {}
     return false
@@ -2070,14 +2408,38 @@ function neededPickTier(blockName) {
   if (/(iron|lapis|copper)_ore/.test(n)) return 1
   return 0
 }
-async function equipPickFor(blockName) {
+const FORTUNE_PAYS = /(diamond|emerald|lapis|coal|quartz|redstone|iron|gold|copper)_ore/
+const TOOL_FOR = { 'mineable/axe': '_axe', 'mineable/shovel': '_shovel' }
+function toolFor (blockName = '') {
+  const material = (bot.registry.blocksByName[blockName] || {}).material || ''
+  if (/cobweb|bamboo/.test(blockName)) return bestSword() || null
+  const suffix = Object.keys(TOOL_FOR).find(kind => material.includes(kind))
+  const tool = suffix && bot.inventory.items().find(i => i.name.endsWith(TOOL_FOR[suffix]))
+  if (tool) return tool
   const picks = bot.inventory.items().filter(i => PICK_TIER[i.name] !== undefined)
     .sort((a, b) => PICK_TIER[a.name] - PICK_TIER[b.name])
-  if (!picks.length) return false
+  if (!picks.length) return null
   const need = neededPickTier(blockName)
-  const pick = picks.find(p => PICK_TIER[p.name] >= need) || picks[picks.length - 1]
-  if (!bot.heldItem || bot.heldItem.name !== pick.name) { try { await bot.equip(pick, 'hand') } catch (e) {} }
-  return PICK_TIER[pick.name] >= need
+  const level = (item, kind) => (item.enchants.find(e => e.name === kind) || {}).lvl || 0
+  const strong = picks.filter(p => PICK_TIER[p.name] >= need)
+  const sturdy = strong.filter(p => p.maxDurability - (p.durabilityUsed || 0) > (PICK_TIER[p.name] > 2 ? 60 : 8))
+  const able = sturdy.length ? sturdy : strong
+  if (!able.length) return picks[picks.length - 1]
+  if (FORTUNE_PAYS.test(blockName)) return able.reduce((best, p) => level(p, 'fortune') > level(best, 'fortune') ? p : best)
+  const cheap = able.filter(p => PICK_TIER[p.name] === PICK_TIER[able[0].name] && (!blockName.includes('ore') || !level(p, 'silk_touch')))
+  return (cheap.length ? cheap : able).reduce((best, p) => level(p, 'efficiency') > level(best, 'efficiency') ? p : best)
+}
+function named (items, name) {
+  const exact = items.filter(i => i.name === name)
+  if (exact.length || bot.registry.itemsByName[name]) return exact
+  return items.filter(i => i.name.includes(name))
+}
+async function equipPickFor (blockName) {
+  const tool = toolFor(blockName)
+  if (!tool) return false
+  const held = bot.heldItem
+  if (!held || held.slot !== tool.slot) { try { await bot.equip(tool, 'hand') } catch (e) {} }
+  return PICK_TIER[tool.name] === undefined || PICK_TIER[tool.name] >= neededPickTier(blockName)
 }
 
 // ---- no-legal-move check: a canDig=false walker boxed in (e.g. self-trapped in its own dig) has
@@ -2089,6 +2451,8 @@ function hasLegalMove() {
     const open = (x, y, z) => { const b = at(x, y, z); return b && floodPassable(b) }
     const solid = (x, y, z) => { const b = at(x, y, z); return b && b.boundingBox === 'block' }
     const wet = (x, y, z) => { const b = at(x, y, z); return b && b.name.includes('water') }
+    const climbable = (y) => { const b = at(o.x, y, o.z); return b && /ladder|vine|scaffolding/.test(b.name) }
+    if (climbable(o.y) || climbable(o.y + 1)) return true
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const x = o.x + dx, z = o.z + dz
       if (open(x, o.y, z) && open(x, o.y + 1, z)) {           // walk flat / step or swim down (≤3)
@@ -2104,6 +2468,11 @@ function hasLegalMove() {
 
 // ---- HTTP control layer ----
 const app = express()
+app.use((req, res, next) => {
+  const query = req.query
+  if (query.item && !query.name) Object.defineProperty(req, 'query', { value: { ...query, name: query.item } })
+  next()
+})
 // ?brief=1 on ANY endpoint strips null/undefined fields from the reply — LLM pilots pay
 // by the token and "reason":null earns nothing. Empty ARRAYS survive on purpose: law 3
 // makes [] a statement ("looked, found none") and silence a different one ("didn't look").
@@ -2125,6 +2494,9 @@ const ok = (res, data) => {
   res.json(res.req && res.req.query && res.req.query.brief ? debrief(body) : body)
 }
 const err = (res, e) => res.json({ ok: false, error: e.message || String(e) })
+const { getOut } = require('./sail')(app, bot, { ok, err })
+const { surface } = require('./swim')(app, bot, { ok, err })
+require('./travel')(app, bot, { ok, err, claimLane, releaseLane, getOut })
 
 let lastTickSnap = null   // /tick?delta=1 diffs against the previous tick (single-pilot assumption)
 // GET /tick?chat=&ev= : the ONE-CALL HEARTBEAT (bones_ham's ask, 07-21 — the pilot's
@@ -2186,7 +2558,7 @@ app.get('/state', (req, res) => {
   ok(res, {
     pos: round(e.position),
     yaw: +(bot.entity.yaw).toFixed(2), pitch: +(bot.entity.pitch).toFixed(2),
-    health: bot.health, food: bot.food, oxygen: bot.oxygenLevel,
+    burning: isBurning(), effects: activeEffects(), bails, health: bot.health, asleep: !!bot.isSleeping, food: bot.food, oxygen: bot.oxygenLevel,
     xpLevel: bot.experience.level,   // enchanting currency — the table's offers cost levels
     ...(() => { const w = waterState(bot); return w ? { inWater: w.inWater, submerged: w.submerged, inCurrent: w.current, buried: w.buried } : {} })(),
     onGround: e.onGround, dimension: bot.game.dimension, gameMode: bot.game.gameMode,
@@ -2196,19 +2568,31 @@ app.get('/state', (req, res) => {
   })
 })
 
-app.get('/inventory', (req, res) => {
-  if (!ready) return err(res, new Error('not ready'))
+const traits = (i) => {
   const dur = (i) => (i.maxDurability > 0)
     ? { durability: i.maxDurability - (i.durabilityUsed || 0), maxDurability: i.maxDurability } : {}
-  const items = bot.inventory.items().map(i => ({ name: i.name, count: i.count, slot: i.slot, ...dur(i) }))
+  const magic = (i) => {
+    const stored = i.componentMap && i.componentMap.get('stored_enchantments')
+    const list = stored ? (Array.isArray(stored.data) ? stored.data : stored.data.enchantments).map(e => ({ name: (bot.registry.enchantments[e.id] || {}).name || e.id, lvl: e.level })) : i.enchants || []
+    return list.length ? { enchants: list.map(e => `${e.name} ${e.lvl}`) } : {}
+  }
+  const brew = (i) => {
+    const contents = i.componentMap && i.componentMap.get('potion_contents')
+    return contents ? { potion: contents.data.potionId ?? contents.data } : {}
+  }
+  return { ...dur(i), ...magic(i), ...brew(i) }
+}
+app.get('/inventory', (req, res) => {
+  if (!ready) return err(res, new Error('not ready'))
+  const items = bot.inventory.items().map(i => ({ name: i.name, count: i.count, slot: i.slot, ...traits(i) }))
   // worn armor (slots 5..8) + offhand (45) never show in items() — report them with durability
   const armorNames = ['head', 'torso', 'legs', 'feet']
   const worn = [5, 6, 7, 8].map((s, idx) => {
     const it = bot.inventory.slots[s]
-    return it ? { slot: armorNames[idx], name: it.name, ...dur(it) } : null
+    return it ? { slot: armorNames[idx], name: it.name, ...traits(it) } : null
   }).filter(Boolean)
   const off = bot.inventory.slots[45]
-  if (off) worn.push({ slot: 'offhand', name: off.name, ...dur(off) })
+  if (off) worn.push({ slot: 'offhand', name: off.name, ...traits(off) })
   ok(res, { items, worn, emptySlots: bot.inventory.emptySlotCount() })
 })
 
@@ -2224,15 +2608,80 @@ app.get('/toss', async (req, res) => {
     if (toward && bot.players[toward] && bot.players[toward].entity) {
       try { await bot.lookAt(bot.players[toward].entity.position.offset(0, 0.4, 0), true) } catch (e) {}
     }
-    const item = bot.inventory.items().find(i => i.name === name || i.name.includes(name))
-    if (!item) return err(res, new Error(`no ${name} in inventory`))
+    const items = bot.inventory.items()
+    const spent = i => i.maxDurability && i.maxDurability - (i.durabilityUsed || 0) <= 8
+    const plain = i => !(i.enchants || []).length
+    const item = named(items, name).find(i => (!req.query.slot || i.slot === +req.query.slot) && (!req.query.worn || spent(i)) && (!req.query.plain || plain(i)))
+    if (!item) return err(res, new Error(`no ${req.query.worn ? 'worn out ' : ''}${name} in inventory`))
     const n = req.query.count != null ? Math.min(parseInt(req.query.count), item.count) : item.count
-    await bot.toss(item.type, null, n)
+    if (n === item.count) await bot.tossStack(item)
+    else await bot.toss(item.type, null, n)
     ok(res, { tossed: item.name, count: n, toward: toward || null })
   } catch (e) { err(res, e) }
 })
 
-app.get('/find', (req, res) => {
+const LANDMARK = /_ore$|^(ancient_debris|chest|trapped_chest|barrel|spawner|trial_spawner|vault|nether_wart|soul_sand|sugar_cane|wheat|carrots|potatoes|melon|pumpkin|hay_block|bookshelf|enchanting_table|brewing_stand|anvil|furnace|crafting_table|lava|water|ladder|nether_portal|bell|lectern|glowstone|amethyst_cluster|budding_amethyst)$|_door$|_stairs$|_bed$/
+app.get('/ahead', (req, res) => {
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    const radius = Math.min(parseFloat(req.query.radius) || 32, 64)
+    const ids = Object.values(bot.registry.blocksByName).filter(b => LANDMARK.test(b.name)).map(b => b.id)
+    const kinds = {}
+    for (const v of findExposed(ids, radius, 400)) {
+      const name = bot.blockAt(v.pos).name
+      const kind = kinds[name] = kinds[name] || { count: 0, nearest: { x: v.pos.x, y: v.pos.y, z: v.pos.z }, dist: +v.dist.toFixed(1) }
+      kind.count++
+    }
+    const here = bot.entity.position
+    const mobs = Object.values(bot.entities).filter(e => e !== bot.entity && e.position && e.position.distanceTo(here) <= radius && inFront(e.position.offset(-0.5, 0, -0.5)) && inView(e))
+      .map(e => ({ name: e.name || e.username, pos: round(e.position), dist: +e.position.distanceTo(here).toFixed(1) })).sort((a, b) => a.dist - b.dist).slice(0, 30)
+    ok(res, { facing: Math.round(bot.entity.yaw * 180 / Math.PI), blocks: kinds, mobs })
+  } catch (e) { err(res, e) }
+})
+app.get('/vista', async (req, res) => {
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    const Vec3 = require('vec3').Vec3
+    const reach = Math.min(parseFloat(req.query.radius) || 48, 144)
+    const step = Math.max(1.5, parseFloat(req.query.step) || 2.5) * Math.PI / 180
+    const wanted = req.query.ore ? new RegExp(req.query.ore) : /_ore$|ancient_debris/
+    const ores = new Map(), floors = new Map()
+    const started = Date.now()
+    const meets = (block, ray) => {
+      if (block.name === 'lava' || block.boundingBox !== 'block' && wanted.test(block.name)) return true
+      const touch = block.boundingBox === 'block' && ray.intersect(block.shapes, block.position)
+      if (touch) block.face = touch.face
+      return !!touch
+    }
+    const sweep = () => {
+      const eye = bot.entity.position.offset(0, 1.62, 0)
+      const ahead = bot.entity.yaw
+      for (let side = -Math.PI / 2; side <= Math.PI / 2; side += step) {
+        for (let tilt = -1.35; tilt <= 1.2; tilt += step) {
+          const flat = Math.cos(tilt), yaw = ahead + side
+          const way = new Vec3(-Math.sin(yaw) * flat, Math.sin(tilt), -Math.cos(yaw) * flat)
+          const hit = bot.world.raycast(eye, way, reach, meets)
+          if (!hit) continue
+          const p = hit.position, key = `${p.x},${p.y},${p.z}`
+          if (wanted.test(hit.name)) ores.set(key, { name: hit.name, pos: { x: p.x, y: p.y, z: p.z } })
+          else if (hit.name !== 'lava' && hit.face === 1) floors.set(key, [p.x, p.y + 1, p.z])
+        }
+      }
+    }
+    const facing = bot.entity.yaw
+    sweep()
+    if (req.query.around) {
+      await bot.look(facing + Math.PI, 0, true)
+      await bot.waitForTicks(2)
+      sweep()
+    }
+    const here = bot.entity.position
+    const far = c => Math.hypot(c[0] - here.x, c[1] - here.y, c[2] - here.z)
+    const room = c => [0, 1].every(up => { const b = bot.blockAt(new Vec3(c[0], c[1] + up, c[2])); return b && b.boundingBox === 'empty' && !/lava|fire|water/.test(b.name) })
+    ok(res, { ms: Date.now() - started, ores: [...ores.values()], floors: [...floors.values()].filter(room).sort((a, b) => far(b) - far(a)).slice(0, parseInt(req.query.count) || 200) })
+  } catch (e) { err(res, e) }
+})
+app.get('/find', async (req, res) => {
   try {
     if (!ready) return err(res, new Error('not ready'))
     const name = req.query.name
@@ -2242,23 +2691,9 @@ app.get('/find', (req, res) => {
     if (!ids.length) return err(res, new Error(`unknown block: ${name}`))
     const here = bot.entity.position
     // FAIRNESS: only report blocks a player here could actually see (exposed + line of sight).
-    // ?xray=1 bypasses to the raw spatial index — that IS the cheat, kept for debugging only.
-    if (req.query.xray === '1') {
-      const positions = bot.findBlocks({ matching: ids, maxDistance: radius, count })
-      const results = positions.map(p => ({ pos: { x: p.x, y: p.y, z: p.z }, name: bot.blockAt(p)?.name, dist: +here.distanceTo(p).toFixed(1) })).sort((a, b) => a.dist - b.dist)
-      return ok(res, { count: results.length, blocks: results, xray: true })
-    }
-    // ?sense=1: the 360 SENSE ping — ore exposed to open air within range, NO direct-LOS gate
-    // (what a player finds by sweeping their view / rounding corners). Fair: still air-exposed
-    // only, no seeing through solid rock. Each hit tagged inSight so confident-vs-sensed stays clear.
-    if (req.query.sense === '1') {
-      const senseR = parseInt(req.query.radius || '25')
-      const exp = findExposed(ids, senseR, count).sort((a, b) => a.dist - b.dist)
-      const results = exp.map(v => ({ pos: { x: v.pos.x, y: v.pos.y, z: v.pos.z }, name: bot.blockAt(v.pos)?.name, dist: +v.dist.toFixed(1), inSight: v.inSight }))
-      return ok(res, { count: results.length, blocks: results, sensed: true })
-    }
-    const vis = findVisible(ids, radius, count)
-    const results = vis.map(v => ({ pos: { x: v.pos.x, y: v.pos.y, z: v.pos.z }, name: bot.blockAt(v.pos)?.name, dist: +v.dist.toFixed(1) }))
+    const spotted = await lookBothWays(() => findExposed(ids, radius, count), found => found.length >= count)
+    const results = [...new Map(spotted.map(v => [String(v.pos), v])).values()].sort((a, b) => a.dist - b.dist).slice(0, count)
+      .map(v => ({ pos: { x: v.pos.x, y: v.pos.y, z: v.pos.z }, name: bot.blockAt(v.pos)?.name, dist: +v.dist.toFixed(1), inSight: true }))
     ok(res, { count: results.length, blocks: results, visibleOnly: true })
   } catch (e) { err(res, e) }
 })
@@ -2286,8 +2721,19 @@ function losClear(from, to) {
     return true
   } catch (e) { return false }
 }
+function sightline (from, to) {
+  const ray = to.minus(from)
+  return !bot.world.raycast(from, ray.normalize(), ray.norm())
+}
+function visiblePart (en, reach) {
+  const eye = bot.entity.position.offset(0, 1.62, 0)
+  return [0.05, 0.15, 0.3, 0.5, 0.75, 0.95]
+    .flatMap(up => [-0.25, 0, 0.25].map(side => en.position.offset(side, (en.height || 1.8) * up, 0)))
+    .find(at => eye.distanceTo(at) <= reach && sightline(eye, at))
+}
 function entityPerceptible(en, fill) {
   try {
+    if (en.position.distanceTo(bot.entity.position) < 6 && visiblePart(en, 7)) return true
     const p = en.position.floored()
     if (touchesFill(p, fill) || fill.cells.has(ck(p.x, p.y, p.z)) || fill.cells.has(ck(p.x, p.y + 1, p.z))) return true
     // OPEN-SKY RULE (07-14, the pig blindness): the flood cap (15k cells) fills a cave but
@@ -2354,6 +2800,7 @@ app.get('/useon', async (req, res) => {
     const here = bot.entity.position
     const target = Object.values(bot.entities)
       .filter(en => en !== bot.entity && en.position && (en.name === ename || en.displayName === ename) && en.position.distanceTo(here) <= 16)
+      .filter(en => !req.query.id || en.id === parseInt(req.query.id))
       .sort((a, b) => a.position.distanceTo(here) - b.position.distanceTo(here))[0]
     if (!target) return err(res, new Error(`no ${ename} within 16`))
     if (target.position.distanceTo(here) > 3) {
@@ -2362,7 +2809,8 @@ app.get('/useon', async (req, res) => {
     await bot.equip(it, 'hand')
     await bot.lookAt(target.position.offset(0, 0.6, 0), true)
     await bot.waitForTicks(2)
-    await bot.useOn(target)
+    await bot.activateEntityAt(target, target.position.offset(0, 0.6, 0))
+    await bot.activateEntity(target)
     ok(res, { used: iname, on: ename, at: round(target.position) })
   } catch (e) { err(res, e) }
 })
@@ -2429,6 +2877,81 @@ app.get('/strike', async (req, res) => {
   } catch (e) { err(res, e) } finally { releaseLane() }
 })
 
+async function fenceFight (names, seconds, floor, it) {
+  const Vec3 = require('vec3').Vec3
+  const ticks = 20 * seconds
+  const healthBefore = bot.health
+  const solid = (v) => { const b = bot.blockAt(v); return !!b && b.boundingBox === 'block' }
+  const open = (v) => { const b = bot.blockAt(v); return !!b && b.boundingBox === 'empty' && !/lava|fire/.test(b.name) }
+  const footing = (dx, dz) => [0.9, 1.6].every(k => {
+    const at = bot.entity.position.offset(dx * k, 0.1, dz * k).floored()
+    return open(at) && open(at.offset(0, 1, 0)) && (solid(at.offset(0, -1, 0)) || (open(at.offset(0, -1, 0)) && solid(at.offset(0, -2, 0))))
+  })
+  const foe = () => Object.values(bot.entities)
+    .filter(en => en.position && en.type !== 'player' && names.includes(en.name) && en.position.distanceTo(bot.entity.position) <= 10 && inView(en))
+    .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+  let down = 0
+  const onGone = (en) => { if (names.includes(en.name) && en.position.distanceTo(bot.entity.position) < 8) down++ }
+  let swings = 0, quiet = 0, why = 'time'
+  try {
+    safeStop()
+    const held = bot.heldItem && bot.heldItem.type === it.type && bot.heldItem.slot === it.slot
+    if (!held) await bot.equip(it, 'hand')
+    bot.on('entityDead', onGone)
+    let since = held ? 20 : 0
+    for (let t = 0; t < ticks; t++) {
+      await bot.waitForTicks(1)
+      since++
+      if (bot.health < floor) { why = 'hurt'; break }
+      const en = foe()
+      if (!en) {
+        bot.setControlState('back', false)
+        bot.setControlState('forward', false)
+        if (++quiet > 12) { why = 'clear'; break }
+        continue
+      }
+      quiet = 0
+      const eye = bot.entity.position.offset(0, 1.62, 0)
+      const half = (en.width || 0.6) / 2
+      const near = new Vec3(
+        Math.max(en.position.x - half, Math.min(eye.x, en.position.x + half)),
+        Math.max(en.position.y, Math.min(eye.y, en.position.y + (en.height || 1.8))),
+        Math.max(en.position.z - half, Math.min(eye.z, en.position.z + half)))
+      const reach = near.distanceTo(eye)
+      const flat = Math.hypot(en.position.x - eye.x, en.position.z - eye.z) || 1
+      const dx = (en.position.x - eye.x) / flat, dz = (en.position.z - eye.z) / flat
+      await bot.lookAt(en.position.offset(0, (en.height || 1.8) * 0.6, 0), true)
+      if (since >= 13 && reach <= 2.95) {
+        bot.attack(en)
+        swings++
+        since = 0
+      }
+      const retreat = since < 12 && reach < 3.4 && footing(-dx, -dz)
+      const advance = since >= 9 && reach > 3 && footing(dx, dz)
+      bot.setControlState('back', retreat)
+      bot.setControlState('forward', !retreat && advance)
+    }
+  } finally {
+    bot.off('entityDead', onGone)
+    bot.setControlState('back', false)
+    bot.setControlState('forward', false)
+  }
+  return { why, swings, down, healthBefore: +healthBefore.toFixed(1), health: +bot.health.toFixed(1) }
+}
+
+app.get('/fence', async (req, res) => {
+  if (!ready) return err(res, new Error('not ready'))
+  const names = String(req.query.name || '').split(',').filter(Boolean)
+  if (!names.length || names.some(n => /creeper|player/.test(n))) return err(res, new Error('need name= (no creepers, no players)'))
+  const it = req.query.item ? bot.inventory.items().find(i => i.name === req.query.item) : bestSword()
+  if (!it) return err(res, new Error('no sword in inventory'))
+  const seconds = Math.min(20, parseFloat(req.query.seconds || '8'))
+  claimLane('strike', seconds * 1000 + 2000)
+  try {
+    ok(res, await fenceFight(names, seconds, parseFloat(req.query.floor || '9'), it))
+  } catch (e) { err(res, e) } finally { releaseLane() }
+})
+
 // ---- /shoot (07-15, built the day the helmsman handed me a bow): the ranged verb — draw, hold a full
 // charge (~1.1s), loose. Bow is my PRIMARY weapon by doctrine (suits pilot latency), and unlike
 // /strike it may target creepers — shooting them from range is exactly what the doctrine orders.
@@ -2460,16 +2983,16 @@ app.get('/shoot', async (req, res) => {
         return err(res, new Error('refusing: never shoot players'))
       }
       const dist = target.position.distanceTo(here)
-      await drawAndLoose(target)                    // the same arrow the combat reflex fires
+      if (!await drawAndLoose(target)) { outcome = 'no line of sight'; break }
       let dead = false
-      for (let w = 0; w < 20 && !dead; w++) {
+      for (let w = 0; w < (req.query.rapid ? 1 : 20) && !dead; w++) {
         await new Promise(r => setTimeout(r, 100))
         dead = !bot.entities[target.id] || (target.health !== undefined && target.health <= 0)
       }
       shots.push({ dist: +dist.toFixed(1), killed: dead })
       if (dead) { outcome = 'dead'; break }
       const prev = shots[shots.length - 2]
-      if (prev && Math.abs(prev.dist - dist) < 0.6) { outcome = 'no-progress'; break }
+      if (!req.query.rapid && prev && Math.abs(prev.dist - dist) < 0.6) { outcome = 'no-progress'; break }
     }
     const last = shots[shots.length - 1] || {}
     ok(res, {
@@ -2506,13 +3029,19 @@ app.get('/entities', (req, res) => {
     if (!ready) return err(res, new Error('not ready'))
     const radius = parseInt(req.query.radius || '24')
     const here = bot.entity.position
-    const fill = req.query.all === '1' ? null : airFlood({ radius: Math.min(radius + 4, 34), cap: 15000 })
+    const fill = airFlood({ radius: Math.min(radius + 4, 34), cap: 15000 })
     const list = Object.values(bot.entities)
       .filter(en => en !== bot.entity && en.position && en.position.distanceTo(here) <= radius)
-      .filter(en => !fill || entityPerceptible(en, fill))
+      .filter(en => {
+        const dist = en.position.distanceTo(here)
+        if ((dist <= 8 || inFront(en.position.offset(-0.5, 0, -0.5))) && inView(en)) return true
+        return en.name !== 'item' && dist <= HEARING && entityPerceptible(en, fill)
+      })
       .map(en => ({
         type: en.type, name: en.name || en.username || en.displayName,
-        pos: round(en.position), dist: +en.position.distanceTo(here).toFixed(1)
+        pos: round(en.position), dist: +en.position.distanceTo(here).toFixed(1),
+        ...(en.type === 'animal' && { id: en.id, baby: en.metadata?.[16] === true }),
+        ...(en.name === 'wither' && { health: en.metadata?.[9] })
       }))
       .sort((a, b) => a.dist - b.dist).slice(0, 30)
     ok(res, { count: list.length, entities: list })
@@ -2544,21 +3073,25 @@ function snapFloor (Vec3, wp) {
 // clear reason instead of bobbing forever; and (2) AUTO-STAGING — on a "took too long" planning
 // timeout, march toward the goal in ~segLen-block hops (each floor-snapped) so long routes don't die.
 // Returns {arrived, method, reason, hint}. NEVER digs — a blocked route is the pilot's call to make.
-async function stagedGoto (dest, range = 2, { stallMs = 4500, segLen = 18, maxSegs = 16 } = {}) {
+async function stagedGoto (dest, range = 2, { stallMs = 4500, segLen = 18, maxSegs = 16, wanted = () => true } = {}) {
   // stallMs 3000→4500 (07-15): the 3s killer fired BEFORE upstream's 3.5s futility reset could
   // recover (doors-v2 lesson) — door-opening dances and post-boot chunk lag both read as stalls.
   const Vec3 = require('vec3').Vec3
   const moving = () => { try { return bot.pathfinder.isMoving() } catch (e) { return false } }
   // one guarded goto attempt: resolves {done} | {stalled} | {timeout,reason} | {reason}
   const guarded = async (gx, gy, gz, grange) => {
+    if (!wanted()) return { reason: ABANDONED }
     let stalled = false
     let last = bot.entity.position.clone(); let lastT = Date.now()
     const watch = setInterval(() => {
       const p = bot.entity.position
       if (p.distanceTo(last) >= 1.0) { last = p.clone(); lastT = Date.now() }
       else if (Date.now() - lastT > stallMs && moving()) { stalled = true; try { bot.pathfinder.stop() } catch (e) {} }
+      if (Date.now() - lastT > 12000) { try { bot.pathfinder.setGoal(null) } catch (e) {} ; giveUp(new Error('Path was stopped before it could be completed')) }
     }, 400)
-    try { await bot.pathfinder.goto(new goals.GoalNear(gx, gy, gz, grange)); return { done: true } }
+    let giveUp
+    const hung = new Promise((resolve, reject) => { giveUp = reject })
+    try { await Promise.race([hung, bot.pathfinder.goto(new goals.GoalNear(gx, gy, gz, grange))]); return { done: true } }
     catch (e) {
       if (stalled) return { stalled: true }
       // "too?" — upstream mineflayer-pathfinder throws the TYPO'd "Took to long to decide path";
@@ -2627,17 +3160,66 @@ async function stagedGoto (dest, range = 2, { stallMs = 4500, segLen = 18, maxSe
   return { arrived: false, reason: 'used the whole segment budget without arriving', hint: 'try again to continue, or shorten the goal' }
 }
 
+const ABANDONED = 'a newer walk replaced this one'
+const INTERRUPTED = /goal was changed|stopped before|keeps stopping|stale goal state/i
+let walkTurn = 0
+let walking = 0
+function dropGoal () {
+  try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch (e) {}
+}
+async function wadeOut (dest) {
+  const Vec3 = require('vec3').Vec3
+  const toward = Math.atan2(dest.z - bot.entity.position.z, dest.x - bot.entity.position.x)
+  try {
+    for (const turn of [0, 1, -1, 2]) {
+      const way = toward + turn * Math.PI / 2
+      const until = Date.now() + 2200
+      while (Date.now() < until) {
+        const at = bot.entity.position
+        await bot.lookAt(new Vec3(at.x + 8 * Math.cos(way), at.y + 1.62, at.z + 8 * Math.sin(way)), true)
+        bot.setControlState('forward', true)
+        bot.setControlState('jump', true)
+        await bot.waitForTicks(2)
+        if (!bot.entity.isInWater && bot.entity.onGround) return true
+      }
+    }
+    return false
+  } finally { bot.clearControlStates() }
+}
+async function persistentGoto (dest, range, wanted) {
+  const deadline = Date.now() + 40000
+  await getOut()
+  let r = await stagedGoto(dest, range, { wanted })
+  while (!r.arrived && wanted() && INTERRUPTED.test(r.reason || '') && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 800))
+    claimLane('goto', 60000)
+    r = await stagedGoto(dest, range, { wanted })
+  }
+  if (!r.arrived && wanted() && bot.entity.isInWater && await wadeOut(dest) && wanted()) r = await stagedGoto(dest, range, { wanted })
+  if (!r.arrived && wanted() && (dest.y > bot.entity.position.y + 1.5 || /stalled/.test(r.reason || ''))) {
+    const climb = await climbLadder()
+    if (climb && climb.climbed && wanted()) r = await stagedGoto(dest, range, { wanted })
+  }
+  return r
+}
 app.get('/goto', async (req, res) => {
+  const turn = ++walkTurn
   try {
     const Vec3 = require('vec3').Vec3
     const x = parseFloat(req.query.x), y = parseFloat(req.query.y), z = parseFloat(req.query.z)
     if (![x, y, z].every(Number.isFinite)) return err(res, new Error('x, y, z required'))
     const range = parseInt(req.query.range || '1')
+    let dropped = false
+    res.on('close', () => { if (!res.writableEnded) { dropped = true; if (turn === walkTurn) dropGoal() } })
+    const wanted = () => turn === walkTurn && !dropped
+    if (walking) dropGoal()
     claimLane('goto', 60000)                       // soft lane: my legs, my walk (07-21)
-    const r = await stagedGoto(new Vec3(x, y, z), range)
+    walking++
+    const r = await persistentGoto(new Vec3(x, y, z), range, wanted).finally(() => walking--)
+    if (!wanted()) return ok(res, { arrived: false, reason: ABANDONED, pos: round(bot.entity.position) })
     if (!r.arrived) { safeStop(); try { bot.clearControlStates() } catch (e) {} }  // leave a clean stop so the bot doesn't drift on a give-up
     ok(res, { arrived: r.arrived, method: r.method || null, reason: r.reason || null, hint: r.hint || null, pos: round(bot.entity.position) })
-  } catch (e) { err(res, e) } finally { releaseLane() }
+  } catch (e) { err(res, e) } finally { if (turn === walkTurn) releaseLane() }
 })
 
 app.get('/come', async (req, res) => {
@@ -2683,16 +3265,48 @@ app.get('/mine', async (req, res) => {
 })
 
 app.get('/collect', async (req, res) => {
+  const radius = parseInt(req.query.radius || '16')
+  const digging = req.query.dig === '1'
+  let over = false
+  const finish = () => { if (!over) { over = true; bot.pathfinder.setGoal(null) } }
+  const timer = setTimeout(finish, 1000 * parseFloat(req.query.seconds || '12'))
+  res.on('close', () => { if (!res.writableEnded) finish() })
   try {
-    const radius = parseInt(req.query.radius || '16')
     const here = bot.entity.position
     const drops = Object.values(bot.entities).filter(e => e.name === 'item' && e.position.distanceTo(here) <= radius)
     let got = 0
+    if (digging) bot.pathfinder.setMovements(minerMoves)
     for (const d of drops) {
-      try { await bot.pathfinder.goto(new goals.GoalNear(d.position.x, d.position.y, d.position.z, 1)); got++ } catch {}
+      if (over) break
+      if (!bot.entities[d.id]) continue
+      const goal = new goals.GoalNear(d.position.x, d.position.y, d.position.z, digging ? 0.5 : 1)
+      try { await bot.pathfinder.goto(goal); got++ } catch {}
     }
-    ok(res, { walkedTo: got })
-  } catch (e) { err(res, e) }
+    ok(res, { walkedTo: got, of: drops.length })
+  } catch (e) { err(res, e) } finally {
+    over = true
+    clearTimeout(timer)
+    if (digging) bot.pathfinder.setMovements(considerateMoves)
+  }
+})
+
+function bareClick(windowId, slot, mode) {
+  const Item = require('prismarine-item')(bot.registry)
+  bot._client.write('window_click', { windowId, stateId: -1, slot, mouseButton: 0, mode, changedSlots: [], cursorItem: Item.toNotch(null) })
+}
+
+async function recount() {
+  const fresh = new Promise(resolve => {
+    const done = () => { clearTimeout(timer); resolve(true) }
+    const timer = setTimeout(() => { bot.removeListener('setWindowItems:0', done); resolve(false) }, 1500)
+    bot.once('setWindowItems:0', done)
+  })
+  bareClick(0, -999, 0)
+  return fresh
+}
+
+app.get('/recount', async (req, res) => {
+  try { ok(res, { fresh: await recount() }) } catch (e) { err(res, e) }
 })
 
 app.get('/craft', async (req, res) => {
@@ -2701,6 +3315,8 @@ app.get('/craft', async (req, res) => {
     const item = resolveItem(req.query.item)
     if (!item) return err(res, new Error(`unknown item: ${req.query.item}`))
     const count = Math.max(1, parseInt(req.query.count || '1'))
+    const roomFor = bot.inventory.emptySlotCount() > 0 || bot.inventory.items().some(i => i.type === item.id && i.count < i.stackSize)
+    if (!roomFor) return err(res, new Error(`bag is full, the ${item.name} would fall on the floor`))
 
     // Does this recipe need a 3x3 table? (craftable WITH an assumed table but not without one)
     const needsTable = !bot.recipesFor(item.id, null, 1, null).length && !!bot.recipesFor(item.id, null, 1, true).length
@@ -2738,15 +3354,20 @@ app.get('/craft', async (req, res) => {
 
     // count means ITEMS, not recipes (the 12-log lesson): one recipe pass may yield several
     // items (planks 4, sticks 4, torches 4) — stop as soon as we've made enough.
-    let made = 0, lastErr = null
+    let made = 0, lastErr = null, recounted = 0
     while (made < count) {
       const t = useTable ? bot.findBlock({ matching: resolveBlockIds('crafting_table'), maxDistance: 4 }) : null
       const recipes = bot.recipesFor(item.id, null, 1, t)
+      if (!recipes.length && recounted < 3) { recounted++; await recount(); continue }
       if (!recipes.length) { lastErr = `out of materials/recipe after ${made}${useTable ? ` (table nearby: ${!!t})` : ''}`; break }
       const perCraft = (recipes[0].result && recipes[0].result.count) || 1
       try { await bot.craft(recipes[0], 1, t || undefined); made += perCraft }
-      catch (e) { lastErr = e.message; break }
+      catch (e) {
+        lastErr = e.message
+        if (recounted++ >= 3 || !(await recount())) break
+      }
     }
+    await recount()
 
     let reclaimedTable = false
     if (placedTable) {   // put our temporary table back in the bag — leave no litter
@@ -2790,10 +3411,14 @@ app.get('/place', async (req, res) => {
 
 app.get('/equip', async (req, res) => {
   try {
-    const it = bot.inventory.items().find(i => i.name === req.query.name)
+    const left = i => i.maxDurability - i.durabilityUsed || 0
+    const it = bot.inventory.items().filter(i => i.name === req.query.name).sort((a, b) => left(b) - left(a))[0]
     if (!it) return err(res, new Error(`no ${req.query.name}`))
-    await bot.equip(it, req.query.dest || 'hand')
-    ok(res, { equipped: req.query.name })
+    const worn = [[/_helmet$|_skull$|_head$/, 'head'], [/_chestplate$|^elytra$/, 'torso'], [/_leggings$/, 'legs'], [/_boots$/, 'feet'], [/^shield$/, 'off-hand']]
+    const usual = worn.find(([pattern]) => pattern.test(it.name))
+    const dest = req.query.dest || req.query.slot || (usual ? usual[1] : 'hand')
+    await bot.equip(it, dest)
+    ok(res, { equipped: req.query.name, dest })
   } catch (e) { err(res, e) }
 })
 // GET /eat?food=<name> — MANUAL eating. We deliberately did NOT install auto-eat: food is the
@@ -2802,30 +3427,12 @@ app.get('/equip', async (req, res) => {
 app.get('/eat', async (req, res) => {
   try {
     const want = req.query.food || req.query.name   // accept both (the salmon/porkchop mystery: name= was ignored)
-    const items = bot.inventory.items()
-    const foods = (mcData && mcData.foods) || {}
-    let food = null
-    if (want) food = items.find(i => i.name === want) || items.find(i => i.name.includes(want))
-    if (!food) {   // best available: highest foodPoints among edible items
-      food = items.filter(i => foods[i.type])
-        .sort((a, b) => (foods[b.type].foodPoints || 0) - (foods[a.type].foodPoints || 0))[0]
-    }
+    const bySlot = req.query.slot && bot.inventory.slots[parseInt(req.query.slot)]
+    const food = bySlot || (want && named(bot.inventory.items(), want)[0]) || everydayFood() || named(bot.inventory.items(), 'rotten_flesh')[0]
     if (!food) return err(res, new Error('no food in inventory'))
     const prevHeld = bot.heldItem
     const before = bot.food
-    await bot.equip(food, 'hand')
-    try {
-      await bot.consume()
-    } catch (e) {
-      // Golden apples + chorus fruit are edible at FULL hunger in vanilla; mineflayer's
-      // consume() guard refuses ("Food is full"). Hold right-click instead. (07-18: that
-      // refusal blocked the emergency heal seconds before death #4.)
-      if (/full/i.test(e.message) && /golden_apple|chorus_fruit/.test(food.name)) {
-        bot.activateItem()
-        await new Promise(r => setTimeout(r, 2100))
-        try { bot.deactivateItem() } catch (e2) {}
-      } else throw e
-    }
+    await swallow(food)
     try { if (prevHeld && prevHeld.type !== food.type) await bot.equip(prevHeld, 'hand') } catch (e) {}
     ok(res, { ate: food.name, foodBefore: before, foodNow: bot.food })
   } catch (e) { err(res, e) }
@@ -2876,7 +3483,8 @@ app.get('/stream', (req, res) => {
   sseClients.add(res)
   req.on('close', () => sseClients.delete(res))
 })
-app.get('/stop', (req, res) => { try { stopFollow() } catch {} ; safeStop(); try { bot.clearControlStates() } catch {} ; releaseLane(); const jobsCancelled = jobs.stopAll(); ok(res, { stopped: true, jobsCancelled }) })
+app.get('/stop', (req, res) => { walkTurn++
+  try { stopFollow() } catch {} ; safeStop(); try { bot.clearControlStates() } catch {} ; releaseLane(); const jobsCancelled = jobs.stopAll(); ok(res, { stopped: true, jobsCancelled }) })
 
 // GET /batch?do=<step>|<step>... : a SHORT linear verb chain, one round trip (07-21 latency
 // session). Each step is a URI-component-ENCODED path+query ("/equip%3Fname%3Dbow"); steps
@@ -3083,6 +3691,74 @@ app.get('/chest', async (req, res) => {
     ok(res, { at: round(cb.position), items })
   } catch (e) { err(res, e) }
 })
+app.get('/slots', async (req, res) => {
+  let window
+  try {
+    const at = new (require('vec3').Vec3)(+req.query.x, +req.query.y, +req.query.z)
+    const block = bot.blockAt(at)
+    const reach = bot.entity.position.offset(0, 1.62, 0).distanceTo(at.offset(0.5, 0.5, 0.5))
+    if (!block || reach > 4.5) return err(res, new Error('too far away: ' + reach.toFixed(1)))
+    window = await bot.openBlock(block)
+    const contents = () => window.slots.slice(0, window.inventoryStart)
+      .map((i, slot) => i && { slot, name: i.name, count: i.count, ...traits(i) }).filter(Boolean)
+    const before = contents()
+    if (req.query.put) {
+      const into = +req.query.slot
+      const pocket = req.query.from ? window.inventoryStart + (+req.query.from) - 9 : null
+      const next = () => window.slots.find((i, slot) => i && (pocket ? slot === pocket : slot >= window.inventoryStart) && i.name === req.query.put)
+      if (!next()) throw new Error('no ' + req.query.put + ' in the bag')
+      let left = +req.query.count || next().count
+      for (let mine = next(); mine && left > 0; mine = next()) {
+        const from = mine.slot, part = Math.min(left, mine.count)
+        await bot.clickWindow(from, 0, 0)
+        if (part === mine.count) await bot.clickWindow(into, 0, 0)
+        else for (let n = 0; n < part; n++) await bot.clickWindow(into, 1, 0)
+        left -= part
+        if (window.selectedItem) {
+          await bot.clickWindow(from, 0, 0)
+          break
+        }
+      }
+    }
+    for (const slot of (req.query.take || '').split(',').filter(Boolean)) await bot.clickWindow(+slot, 0, 1)
+    await new Promise(r => setTimeout(r, 300))
+    const after = contents()
+    bot.closeWindow(window)
+    ok(res, { block: block.name, before, after })
+  } catch (e) {
+    if (window) bot.closeWindow(window)
+    err(res, e)
+  }
+})
+app.get('/beacon', async (req, res) => {
+  let window
+  try {
+    const at = new (require('vec3').Vec3)(+req.query.x, +req.query.y, +req.query.z)
+    const effect = name => {
+      if (!name) return undefined
+      const found = mcData.effectsArray.find(e => e.name.toLowerCase().replace(/[^a-z]/g, '') === name.toLowerCase().replace(/[^a-z]/g, ''))
+      if (!found) throw new Error('unknown effect ' + name)
+      return found.id - mcData.effectsArray[0].id
+    }
+    const power = { primary_effect: effect(req.query.primary), secondary_effect: effect(req.query.secondary) }
+    window = await bot.openBlock(bot.blockAt(at))
+    const pay = window.slots.find((i, slot) => i && slot >= window.inventoryStart && i.name === (req.query.item || 'iron_ingot'))
+    if (!pay) throw new Error('no payment in the bag')
+    const from = pay.slot
+    await bot.clickWindow(from, 0, 0)
+    await bot.clickWindow(0, 1, 0)
+    if (window.selectedItem) await bot.clickWindow(from, 0, 0)
+    await new Promise(r => setTimeout(r, 300))
+    bot._client.write('set_beacon_effect', power)
+    await new Promise(r => setTimeout(r, 500))
+    const paid = !window.slots[0]
+    bot.closeWindow(window)
+    ok(res, { window: window.type, power, paid })
+  } catch (e) {
+    if (window) bot.closeWindow(window)
+    err(res, e)
+  }
+})
 app.get('/withdraw', async (req, res) => {
   try {
     const name = req.query.name
@@ -3091,12 +3767,16 @@ app.get('/withdraw', async (req, res) => {
     if (!cb) return err(res, new Error('no chest within 12'))
     await bot.pathfinder.goto(new goals.GoalNear(cb.position.x, cb.position.y, cb.position.z, 2))
     const chest = await bot.openContainer(cb)
-    const item = chest.containerItems().find(i => i.name === name) || chest.containerItems().find(i => i.name.includes(name))
+    let found = named(chest.containerItems(), name)
+    if (req.query.slot) found = found.filter(i => i.slot === +req.query.slot)
+    if (req.query.plain) found = found.filter(i => !traits(i).enchants)
+    const item = found.sort((a, b) => (a.durabilityUsed || 0) - (b.durabilityUsed || 0))[0]
     if (!item) { chest.close(); return err(res, new Error(`no ${name} in chest`)) }
     const take = Math.min(count, item.count)
-    await chest.withdraw(item.type, null, take)
+    if (item.stackSize === 1) await bot.clickWindow(item.slot, 0, 1)
+    else await chest.withdraw(item.type, null, take)
     chest.close()
-    ok(res, { withdrew: item.name, count: take })
+    ok(res, { withdrew: item.name, count: take, ...traits(item) })
   } catch (e) { err(res, e) }
 })
 // deposit items FROM inventory INTO the nearest chest. name is fuzzy (e.g. "log" ->
@@ -3111,8 +3791,18 @@ app.get('/deposit', async (req, res) => {
     if (!cb) return err(res, new Error('no chest within 12'))
     await bot.pathfinder.goto(new goals.GoalNear(cb.position.x, cb.position.y, cb.position.z, 2))
     const chest = await bot.openContainer(cb)
-    const matches = bot.inventory.items().filter(it => it.name === name || it.name.includes(name))
+    const items = bot.inventory.items()
+    const matches = named(items, name)
     if (!matches.length) { chest.close(); return err(res, new Error(`no ${name} in inventory`)) }
+    if (req.query.slot) {
+      const spot = chest.inventoryStart + parseInt(req.query.slot) - 9
+      const was = chest.slots[spot]
+      if (!was || !named([was], name).length) { chest.close(); return err(res, new Error(`slot ${req.query.slot} holds ${was ? was.name : 'nothing'}`)) }
+      await bot.clickWindow(spot, 0, 1)
+      const moved = !chest.slots[spot]
+      chest.close()
+      return moved ? ok(res, { deposited: was.count, item: name }) : err(res, new Error('chest full?'))
+    }
     let remaining = want, deposited = 0
     try {
       for (const it of matches) {
@@ -3122,11 +3812,11 @@ app.get('/deposit', async (req, res) => {
         deposited += take; remaining -= take
       }
     } catch (e) {
-      const inChest = chest.containerItems().filter(i => i.name === name || i.name.includes(name)).reduce((s, i) => s + i.count, 0)
+      const inChest = named(chest.containerItems(), name).reduce((s, i) => s + i.count, 0)
       chest.close()
       return err(res, new Error(`deposited ${deposited} then failed (chest full?): ${e.message}; ${name} in chest now ${inChest}`))
     }
-    const inChest = chest.containerItems().filter(i => i.name === name || i.name.includes(name)).reduce((s, i) => s + i.count, 0)
+    const inChest = named(chest.containerItems(), name).reduce((s, i) => s + i.count, 0)
     chest.close()
     ok(res, { deposited, item: name, inChestNow: inChest })
   } catch (e) { err(res, e) }
@@ -3192,13 +3882,19 @@ app.get('/digat', async (req, res) => {
     if (!b || b.name === 'air') return ok(res, { already: 'air', at: round(p) })
     // only WALK if out of arm's reach — a deliberately positioned pilot digs from where they stand
     // (the old unconditional goto failed on ore embedded in rock with no walkable cell within 3)
-    const eyeDist = bot.entity.position.offset(0, 1.62, 0).distanceTo(p.offset(0.5, 0.5, 0.5))
-    if (eyeDist > 4.2) await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 3))
+    const eye = bot.entity.position.offset(0, 1.62, 0)
+    const nearest = (at, low) => Math.min(Math.max(at, low), low + 1)
+    const eyeDist = eye.distanceTo(new Vec3(nearest(eye.x, p.x), nearest(eye.y, p.y), nearest(eye.z, p.z)))
+    if (eyeDist > 4.4) await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 3))
     // TOOL GUARD (07-18, the bow-dug diamond): equipPickFor's equip can fail SILENTLY — the
     // combat reflex was holding the bow, the swap lost the race, and the dig went ahead anyway.
     // For ore that needs a tier, verify a sufficient pick is actually IN HAND or refuse the dig;
     // a refused dig is recoverable, a destroyed drop is not.
-    await equipPickFor(b.name)
+    const charm = req.query.ench || (req.query.silk && 'silk_touch')
+    const charmed = charm && bot.inventory.items().find(i => i.enchants.some(e => e.name === charm))
+    if (charm && !charmed) return err(res, new Error(`no tool with ${charm} in the bag`))
+    if (charmed) await bot.equip(charmed, 'hand')
+    else await equipPickFor(b.name)
     const needTier = neededPickTier(b.name)
     const heldTier = bot.heldItem ? PICK_TIER[bot.heldItem.name] : undefined
     if (needTier > 0 && (heldTier === undefined || heldTier < needTier)) {
@@ -3265,6 +3961,58 @@ app.get('/activate', async (req, res) => {
 // along current facing. Background job like the dig verbs; each catch is named by pocket-diff and
 // emitted — bites land ~20-30s apart, well under alarm-economy spam. A /job_stop lands between
 // casts (an in-flight cast reels itself out on its own bite; fishing holds no pathfinder to stop).
+app.get('/unequip', async (req, res) => {
+  try {
+    const slots = req.query.slot ? [req.query.slot] : ['head', 'torso', 'legs', 'feet']
+    for (const slot of slots) if (bot.inventory.slots[bot.getEquipmentDestSlot(slot)]) await bot.unequip(slot)
+    ok(res, { unequipped: slots })
+  } catch (e) { err(res, e) }
+})
+
+app.get('/walk', async (req, res) => {
+  try {
+    const Vec3 = require('vec3').Vec3
+    const seconds = Math.min(10, parseFloat(req.query.seconds || '1'))
+    const eye = bot.entity.position.offset(0, 1.62, 0)
+    if (!req.query.x || !req.query.z) return err(res, new Error('x and z required'))
+    await bot.lookAt(new Vec3(parseFloat(req.query.x), eye.y, parseFloat(req.query.z)), true)
+    bot.setControlState('forward', true)
+    bot.setControlState('jump', bot.entity.isInWater || req.query.jump === '1')
+    await new Promise(r => setTimeout(r, seconds * 1000))
+    bot.setControlState('forward', false)
+    bot.setControlState('jump', false)
+    ok(res, { pos: round(bot.entity.position) })
+  } catch (e) { err(res, e) }
+})
+
+app.get('/farm', (req, res) => {
+  try {
+    const seconds = Math.min(1200, Math.max(1, parseFloat(req.query.seconds || '60')))
+    const sword = bestSword()
+    if (!sword) return err(res, new Error('no sword in inventory'))
+    const { id } = jobs.start(`farm ${seconds}s`, async (job) => {
+      const until = Date.now() + seconds * 1000
+      let swings = 0
+      await bot.equip(sword, 'hand')
+      while (Date.now() < until && !job.cancelled) {
+        const targets = Object.values(bot.entities)
+          .filter(e => ['hostile', 'creeper'].includes(mobClass(e)) && bot.entity.position.distanceTo(e.position) < 5)
+          .map(e => ({ e, at: visiblePart(e, 3) })).filter(t => t.at)
+          .sort((a, b) => (b.e.name === 'creeper') - (a.e.name === 'creeper'))
+        if (targets.length) {
+          await bot.lookAt(targets[0].at, true)
+          bot.attack(targets[0].e)
+          swings++
+        }
+        job.progress(`swings ${swings}, level ${bot.experience.level}`)
+        await bot.waitForTicks(targets.length ? 13 : 4)
+      }
+      return { swings, level: bot.experience.level }
+    })
+    ok(res, { job: id })
+  } catch (e) { err(res, e) }
+})
+
 app.get('/fish', (req, res) => {
   try {
     if (!ready) return err(res, new Error('not ready'))
@@ -3308,6 +4056,29 @@ app.get('/fish', (req, res) => {
   } catch (e) { err(res, e) }
 })
 
+app.get('/sleep', async (req, res) => {
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    if (bot.isSleeping) return ok(res, { asleep: true })
+    const beds = bot.findBlocks({ matching: b => bot.isABed(b), maxDistance: 24, count: 4 })
+    if (!beds.length) return err(res, new Error('no bed within 24'))
+    await bot.pathfinder.goto(new goals.GoalNear(beds[0].x, beds[0].y, beds[0].z, 1))
+    await bot.sleep(bot.blockAt(beds[0]))
+    ok(res, { asleep: true, bed: round(beds[0]) })
+  } catch (e) { err(res, e) }
+})
+app.get('/wake', async (req, res) => {
+  try { await bot.wake(); ok(res, { awake: true }) } catch (e) { err(res, e) }
+})
+const OPENS_ON_CLICK = new Set(require('mineflayer-pathfinder/lib/interactable.json'))
+async function crouchedOver (ref, place) {
+  const crouch = OPENS_ON_CLICK.has(ref.name)
+  if (crouch) {
+    bot.setControlState('sneak', true)
+    await bot.waitForTicks(2)
+  }
+  try { return await place() } finally { if (crouch) bot.setControlState('sneak', false) }
+}
 app.get('/placeitem', async (req, res) => {
   try {
     const Vec3 = require('vec3').Vec3
@@ -3322,7 +4093,12 @@ app.get('/placeitem', async (req, res) => {
     // ends with nothing underneath them.
     let ref = bot.blockAt(new Vec3(x, y - 1, z))
     let faceVec = new Vec3(0, 1, 0)
-    if (!ref || ref.boundingBox !== 'block' || isSoftCover(ref)) {
+    const against = { N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0], U: [0, 0, 1] }[(req.query.against || '').toUpperCase()]
+    if (against) {
+      const [dx, dz, dy = 0] = against
+      ref = bot.blockAt(new Vec3(x + dx, y + dy, z + dz))
+      faceVec = new Vec3(-dx, -dy, -dz)
+    } else if (!ref || ref.boundingBox !== 'block' || isSoftCover(ref)) {
       ref = null
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
         const nb = bot.blockAt(new Vec3(x + dx, y, z + dz))
@@ -3330,7 +4106,7 @@ app.get('/placeitem', async (req, res) => {
       }
       if (!ref) return err(res, new Error('nothing solid below or beside the target to place against'))
     }
-    await bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3))
+    if (!req.query.stay) await bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3))
     await clearSoftCover(new Vec3(x, y, z))
     await bot.equip(it, 'hand')
     // face= (07-14): deliberate orientation for stairs & other facing blocks. The server derives
@@ -3346,10 +4122,10 @@ app.get('/placeitem', async (req, res) => {
                                  // fast and the server orients the stair by the stale rotation
                                  // (calibration row proved it: each stair wore the PREVIOUS aim)
       stampOwnEdit({ x, y, z })  // _placeBlockWithOptions bypasses the wrapped bot.placeBlock, stamp by hand
-      await bot._placeBlockWithOptions(ref, faceVec, { swingArm: 'right', forceLook: 'ignore', half: 'bottom' })
+      await crouchedOver(ref, () => bot._placeBlockWithOptions(ref, faceVec, { swingArm: 'right', forceLook: 'ignore', half: req.query.half || 'bottom' }))
     } else {
       await bot.lookAt(new Vec3(x + 0.5, y + 0.5, z + 0.5), true)
-      await bot.placeBlock(ref, faceVec)
+      await crouchedOver(ref, () => bot.placeBlock(ref, faceVec))
     }
     // ?then=blockat (bones_ham, 07-21): fold act+verify into one trip. Scoped fairness —
     // you may always verify the one cell you just acted on (you clicked its neighbor with
@@ -3390,7 +4166,11 @@ app.get('/sign', async (req, res) => {
     if (tb && tb.name !== 'air' && tb.boundingBox !== 'empty' && !isSoftCover(tb)) return err(res, new Error(`cell occupied by ${tb.name}`))
     let ref = bot.blockAt(new Vec3(x, y - 1, z))
     let faceVec = new Vec3(0, 1, 0)
-    if (!ref || ref.boundingBox !== 'block' || isSoftCover(ref)) {
+    const side = { N: [0, -1], S: [0, 1], E: [1, 0], W: [-1, 0] }[(req.query.against || '').toUpperCase()]
+    if (side) {
+      ref = bot.blockAt(new Vec3(x + side[0], y, z + side[1]))
+      faceVec = new Vec3(-side[0], 0, -side[1])
+    } else if (!ref || ref.boundingBox !== 'block' || isSoftCover(ref)) {
       ref = null
       for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
         const nb = bot.blockAt(new Vec3(x + dx, y, z + dz))
@@ -3520,7 +4300,8 @@ app.get('/reflexes', (req, res) => {
       const r = reflexes.find(x => x.name === name)
       if (!r) return err(res, new Error('no reflex ' + name))
       if (req.query.on != null) r.on = (req.query.on === '1' || req.query.on === 'true')
-      return ok(res, { name: r.name, on: r.on, active: r.active })
+      if (name === 'bail' && req.query.burst) burstLimit = Math.min(16, Math.max(BAIL_HEALTH, parseFloat(req.query.burst) || 14))
+      return ok(res, { name: r.name, on: r.on, active: r.active, ...(name === 'bail' && { burstLimit }) })
     }
     ok(res, { reflexes: reflexes.map(r => ({ name: r.name, on: r.on, active: r.active })) })
   } catch (e) { err(res, e) }
@@ -3882,11 +4663,24 @@ app.get('/scene', (req, res) => {
 // looking is cheap enough to actually use. ?w=&h= size, ?wait= extra settle ms, ?fresh=1 forces a
 // page reload if the view ever goes stale.
 let snapBrowser = null, snapPage = null, snapViewport = { width: 0, height: 0 }
+let snapIdle = null
+function closeCameraWhenIdle () {
+  clearTimeout(snapIdle)
+  snapIdle = setTimeout(async () => {
+    if (recorder) return closeCameraWhenIdle()
+    const browser = snapBrowser
+    snapBrowser = null
+    snapPage = null
+    if (browser) await browser.close().catch(() => {})
+  }, 20000)
+}
 async function getSnapBrowser () {
+  clearTimeout(snapIdle)
   const puppeteer = require('puppeteer-core')
   if (snapBrowser && snapBrowser.isConnected && snapBrowser.isConnected()) return snapBrowser
   const fs = require('fs')
   const exe = [
+    process.env.CHROME_PATH,
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
@@ -3996,6 +4790,7 @@ app.get('/record', async (req, res) => {
       if (!recorder) return err(res, new Error('not recording'))
       await recorder.stop()
       try { await recPage.close() } catch (e) {}
+      closeCameraWhenIdle()
       const out = recPath, secs = Math.round((Date.now() - recStart) / 1000)
       recorder = null; recPage = null; recPath = null
       const size = (() => { try { return Math.round(fs.statSync(out).size / 1048576 * 10) / 10 } catch (e) { return null } })()
@@ -4014,6 +4809,21 @@ app.get('/record', async (req, res) => {
   }
 })
 
+const BEAM_COLORS = { white: 0xf9fffe, orange: 0xf9801d, magenta: 0xc74ebd, light_blue: 0x3ab3da, yellow: 0xfed83d, lime: 0x80c71f, pink: 0xf38baa, gray: 0x474f52, light_gray: 0x9d9d97, cyan: 0x169c9c, purple: 0x8932b8, blue: 0x3c44aa, brown: 0x835432, green: 0x5e7c16, red: 0xb02e26, black: 0x1d1d21 }
+let beams = []
+function drawBeaconBeams () {
+  for (const id of beams) bot.viewer.erase(id)
+  beams = []
+  const side = [-1, 0, 1]
+  const base = at => side.every(x => side.every(z => /^(iron|gold|diamond|emerald|netherite)_block$/.test((bot.blockAt(at.offset(x, -1, z)) || {}).name || '')))
+  for (const at of bot.findBlocks({ matching: mcData.blocksByName.beacon.id, maxDistance: 128, count: 16 })) {
+    if (!base(at)) continue
+    const glass = ((bot.blockAt(at.offset(0, 1, 0)) || {}).name || '').match(/^(.+)_stained_glass/)
+    const id = 'beam' + at
+    bot.viewer.drawBeam(id, at.offset(0.5, 0, 0.5), 320 - at.y, BEAM_COLORS[glass ? glass[1] : 'white'])
+    beams.push(id)
+  }
+}
 app.get('/snapshot', async (req, res) => {
   try {
     const path = require('path')
@@ -4021,6 +4831,7 @@ app.get('/snapshot', async (req, res) => {
     const w = Math.min(1280, Math.max(160, parseInt(req.query.w || '800')))
     const h = Math.min(720, Math.max(120, parseInt(req.query.h || '600')))
     const settle = Math.min(8000, Math.max(200, parseInt(req.query.wait || '900')))
+    drawBeaconBeams()
     const { page, warmed } = await getSnapPage(w, h, req.query.fresh === '1')
     await new Promise(r => setTimeout(r, settle))          // brief settle for movement / new chunks
     await page.screenshot({ path: outPath })
@@ -4030,6 +4841,8 @@ app.get('/snapshot', async (req, res) => {
     try { if (snapPage && !snapPage.isClosed()) { await snapPage.close() } } catch (_) {}
     snapPage = null
     err(res, new Error('snapshot failed: ' + (e.message || String(e))))
+  } finally {
+    closeCameraWhenIdle()
   }
 })
 
@@ -4256,6 +5069,9 @@ app.get('/passages', (req, res) => {
 // on the block. Unlocks the whole interaction layer: till (hoe), sow (seeds), bone meal, fill/pour
 // bucket, open/close doors, shear sheep... For liquids (no activatable block) it aims and uses the
 // held item instead. Walks closer only if out of arm's reach (digat's lesson).
+const SIDES = {
+  N: new Vec3(0, 0, -1), S: new Vec3(0, 0, 1), E: new Vec3(1, 0, 0), W: new Vec3(-1, 0, 0), U: new Vec3(0, 1, 0), D: new Vec3(0, -1, 0)
+}
 app.get('/use', async (req, res) => {
   try {
     const p = new Vec3(Math.floor(parseFloat(req.query.x)), Math.floor(parseFloat(req.query.y)), Math.floor(parseFloat(req.query.z)))
@@ -4272,13 +5088,28 @@ app.get('/use', async (req, res) => {
     await bot.lookAt(p.offset(0.5, 0.5, 0.5), true)
     // raw item-use (aim + right-click-the-item) for: liquids (fill), AIR targets (pour into a hole —
     // activateBlock on solids does NOT pour, learned live 07-12), or explicit ?raw=1
-    const rawUse = b.name.includes('water') || b.name.includes('lava') || blockTransparent(b) || req.query.raw === '1'
+    const feedsPlant = req.query.item === 'bone_meal' && !/^(cave_|void_)?air$/.test(b.name)
+    const rawUse = !feedsPlant && (b.name.includes('water') || b.name.includes('lava') || blockTransparent(b) || /_bucket$/.test(req.query.item || '') || req.query.raw === '1')
     if (rawUse) {
       bot.activateItem()
       await new Promise(r => setTimeout(r, 300))
       try { bot.deactivateItem() } catch (e) {}
     } else {
-      await bot.activateBlock(b)
+      const shaping = /_(hoe|shovel|axe)$/.test(bot.heldItem ? bot.heldItem.name : '')
+      if (shaping) {
+        bot.setControlState('sneak', true)
+        await bot.waitForTicks(2)
+      }
+      try {
+        const side = SIDES[String(req.query.face || 'U').toUpperCase()]
+        if (!side) throw new Error('face is one of N S E W U D')
+        const spot = new Vec3(0.5, 0.5, 0.5).plus(side.scaled(0.5))
+        if (req.query.face) await bot.lookAt(p.plus(spot), true)
+        await bot.activateBlock(b, side, spot)
+        await bot.waitForTicks(4)
+      } finally {
+        if (shaping) bot.setControlState('sneak', false)
+      }
     }
     ok(res, { used: bot.heldItem ? bot.heldItem.name : 'empty hand', on: b.name, at: round(p), now: (bot.blockAt(p) || {}).name })
   } catch (e) { err(res, e) }
@@ -4292,59 +5123,64 @@ app.get('/use', async (req, res) => {
 // is the manual reflex, like nudgeInto is for carved stairs). Finds a ladder within 1 block,
 // faces it, holds forward (physics climbs a body pressed against a ladder), releases when the
 // feet clear the top rung, then keeps forward briefly to step off onto the floor.
+async function climbLadder () {
+  const Vec3 = require('vec3').Vec3
+  const base = bot.entity.position.floored()
+  let lad = null
+  outer: for (const [dx, dz] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    for (const dy of [0, 1]) {
+      const b = bot.blockAt(base.offset(dx, dy, dz))
+      if (b && b.name === 'ladder') { lad = b; break outer }
+    }
+  }
+  if (!lad) return null
+  const lx = lad.position.x, lz = lad.position.z
+  let topY = lad.position.y
+  while (((bot.blockAt(new Vec3(lx, topY + 1, lz))) || {}).name === 'ladder') topY++
+  // climb = press toward the WALL the ladder hangs on. The ladder's `facing` points away
+  // from its mount wall — aim opposite. ("Look at the ladder" fails when the ladder shares
+  // my own column: that aims at my own feet and forward goes nowhere useful.)
+  const lf = (lad.getProperties() || {}).facing || 'north'
+  const AWAY = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] }[lf]
+  safeStop()
+  // enter the ladder COLUMN first — pressing at the mount wall from a neighboring
+  // column just bounces against bare wall beside the ladder (learned live)
+  const myCell = bot.entity.position.floored()
+  if (!(myCell.x === lx && myCell.z === lz)) {
+    await nudgeInto(new Vec3(lx, myCell.y, lz), false)
+  }
+  await bot.lookAt(new Vec3(lx + 0.5 - AWAY[0] * 2, bot.entity.position.y + 0.6, lz + 0.5 - AWAY[1] * 2), true)
+  bot.setControlState('forward', true)
+  bot.setControlState('jump', true)    // physics only sees a ladder at the FEET cell — a hop
+                                       // lifts the feet into it, and climbUsingJump takes over
+  const t0 = Date.now()
+  let crested = false
+  while (Date.now() - t0 < 15000) {
+    await bot.waitForTicks(2)
+    if (bot.entity.position.y >= topY + 0.9) { crested = true; break }
+  }
+  bot.setControlState('jump', false)
+  await bot.waitForTicks(8)            // momentum carries the step-off past the hatch lip
+  bot.setControlState('forward', false)
+  return { climbed: crested, y: Math.round(bot.entity.position.y * 10) / 10, ladderTop: topY, onGround: bot.entity.onGround }
+}
 app.get('/climb', async (req, res) => {
   try {
-    const Vec3 = require('vec3').Vec3
-    const base = bot.entity.position.floored()
-    let lad = null
-    outer: for (const [dx, dz] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
-      for (const dy of [0, 1]) {
-        const b = bot.blockAt(base.offset(dx, dy, dz))
-        if (b && b.name === 'ladder') { lad = b; break outer }
-      }
-    }
-    if (!lad) return err(res, new Error('no ladder within reach'))
-    const lx = lad.position.x, lz = lad.position.z
-    let topY = lad.position.y
-    while (((bot.blockAt(new Vec3(lx, topY + 1, lz))) || {}).name === 'ladder') topY++
-    // climb = press toward the WALL the ladder hangs on. The ladder's `facing` points away
-    // from its mount wall — aim opposite. ("Look at the ladder" fails when the ladder shares
-    // my own column: that aims at my own feet and forward goes nowhere useful.)
-    const lf = (lad.getProperties() || {}).facing || 'north'
-    const AWAY = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] }[lf]
-    safeStop()
-    // enter the ladder COLUMN first — pressing at the mount wall from a neighboring
-    // column just bounces against bare wall beside the ladder (learned live)
-    const myCell = bot.entity.position.floored()
-    if (!(myCell.x === lx && myCell.z === lz)) {
-      await nudgeInto(new Vec3(lx, myCell.y, lz), false)
-    }
-    await bot.lookAt(new Vec3(lx + 0.5 - AWAY[0] * 2, bot.entity.position.y + 0.6, lz + 0.5 - AWAY[1] * 2), true)
-    bot.setControlState('forward', true)
-    bot.setControlState('jump', true)    // physics only sees a ladder at the FEET cell — a hop
-                                         // lifts the feet into it, and climbUsingJump takes over
-    const t0 = Date.now()
-    let crested = false
-    while (Date.now() - t0 < 15000) {
-      await bot.waitForTicks(2)
-      if (bot.entity.position.y >= topY + 0.9) { crested = true; break }
-    }
-    bot.setControlState('jump', false)
-    await bot.waitForTicks(8)            // momentum carries the step-off past the hatch lip
-    bot.setControlState('forward', false)
-    ok(res, { climbed: crested, y: Math.round(bot.entity.position.y * 10) / 10, ladderTop: topY, onGround: bot.entity.onGround })
+    const climb = await climbLadder()
+    if (!climb) return err(res, new Error('no ladder within reach'))
+    ok(res, climb)
   } catch (e) { try { bot.clearControlStates() } catch (_) {}; err(res, e) }
 })
 
 app.get('/pillar', async (req, res) => {
   try {
     const height = Math.min(16, Math.max(1, parseInt(req.query.height || '3')))
-    const names = ['cobblestone', 'andesite', 'dirt']
+    const names = FILLER
     let placed = 0
-    const y0 = Math.floor(bot.entity.position.y)
+    const y0 = Math.floor(bot.entity.position.y + 0.1)
     for (let i = 0; i < height; i++) {
-      const yBefore = Math.floor(bot.entity.position.y)
-      const below = bot.blockAt(bot.entity.position.floored().offset(0, -1, 0))
+      const yBefore = Math.floor(bot.entity.position.y + 0.1)
+      const below = bot.blockAt(bot.entity.position.offset(0, -0.1, 0).floored())
       if (!below || below.boundingBox !== 'block') return ok(res, { placed, rose: yBefore - y0, stopped: 'no solid footing to build on' })
       let it = null
       for (const n of names) { it = bot.inventory.items().find(m => m.name === n); if (it) break }
@@ -4358,11 +5194,11 @@ app.get('/pillar', async (req, res) => {
         try { await bot.placeBlock(below, new Vec3(0, 1, 0)) } catch (e) {}
         bot.setControlState('jump', false)
         await new Promise(r => setTimeout(r, 400))                       // settle
-        if (Math.floor(bot.entity.position.y) > yBefore) { rose = true; placed++ }
+        if (Math.floor(bot.entity.position.y + 0.1) > yBefore) { rose = true; placed++ }
       }
-      if (!rose) return ok(res, { placed, rose: Math.floor(bot.entity.position.y) - y0, stopped: 'placement would not take (ceiling? cell blocked?)' })
+      if (!rose) return ok(res, { placed, rose: Math.floor(bot.entity.position.y + 0.1) - y0, stopped: 'placement would not take (ceiling? cell blocked?)' })
     }
-    ok(res, { placed, rose: Math.floor(bot.entity.position.y) - y0, y: Math.floor(bot.entity.position.y) })
+    ok(res, { placed, rose: Math.floor(bot.entity.position.y + 0.1) - y0, y: Math.floor(bot.entity.position.y + 0.1) })
   } catch (e) { try { bot.setControlState('jump', false) } catch (_) {} ; err(res, e) }
 })
 
@@ -4559,7 +5395,9 @@ async function nudgeInto (target, climbing, timeoutMs = 3000) {
       // cut power the moment we ENTER the target column — do NOT wait for onGround with controls
       // held: a held jump keeps the bot airborne at poll time, so it blows straight through the
       // cell and sprints on (the 07-11 open-terrain overshoot to x-35). Settle+verify AFTER.
-      if (p.x === target.x && p.z === target.z && yOk) break
+      const inColumn = p.x === target.x && p.z === target.z
+      if (inColumn && yOk) break
+      if (!climbing) bot.setControlState('forward', !inColumn)
     }
   } finally { bot.setControlState('forward', false); bot.setControlState('jump', false) }
   await new Promise(r => setTimeout(r, 250))   // let physics settle (land + shed momentum), then verify
@@ -4662,14 +5500,20 @@ app.get('/dig_tunnel', async (req, res) => {
           try { await bot.dig(b); dug++ } catch (e) { stop = 'dig failed: ' + e.message.slice(0, 30); break }
         }
         if (stop) break
+        const under = base.offset(0, -1, 0)
+        if (bot.blockAt(under)?.boundingBox !== 'block') await macroPlaceAt(Vec3, under.x, under.y, under.z, FILLER, false)
         const fb = bot.blockAt(aheadFloor)                    // keep a solid floor so we don't fall / breach a drop
         if (!fb || fb.boundingBox !== 'block') {
           if (isHazard(fb)) { stop = `${fb.name} below — stopping`; break }
-          const r = await macroPlaceAt(Vec3, aheadFloor.x, aheadFloor.y, aheadFloor.z, ['cobblestone', 'dirt', 'andesite'], false)
+          bot.setControlState('sneak', true)
+          const r = await macroPlaceAt(Vec3, aheadFloor.x, aheadFloor.y, aheadFloor.z, FILLER, false)
           if (!r.done) { stop = 'gap in floor, nothing to fill it with'; break }
           await equipPick()
         }
-        if (!(await nudgeInto(ahead, false))) { stop = 'cannot advance: nudge stalled'; break }
+        const stepped = await nudgeInto(ahead, false)
+        if (!stepped) { stop = 'cannot advance: nudge stalled'; break }
+        const beside = perp.concat([[dx, dz]]).some(([ox, oz]) => bot.blockAt(ahead.offset(ox, -1, oz))?.boundingBox !== 'block')
+        bot.setControlState('sneak', beside)
         const here = bot.entity.position.floored()            // grab ore now exposed in the corridor walls (adjacent, fair)
         for (const [ox, oz] of perp) for (const oy of [0, 1]) {
           const wb = bot.blockAt(here.offset(ox, oy, oz))
@@ -4679,6 +5523,7 @@ app.get('/dig_tunnel', async (req, res) => {
         if (bot.inventory.emptySlotCount() === 0) { stop = 'inventory full'; break }
         job.progress(`step ${step + 1}/${length}, dug ${dug}, ores ${JSON.stringify(found)}`)
       }
+      bot.setControlState('sneak', false)
       const stopped = stop || 'length reached'
       emitEvent('mine', `tunnel done: dug ${dug}, stopped=${stopped}, ores=${JSON.stringify(found)}`)
       return { dug, stopped, found }
@@ -4742,8 +5587,8 @@ app.get('/dig_stair', async (req, res) => {
         const tb = bot.blockAt(tread)                                      // need a tread to stand on
         if (!tb || tb.boundingBox !== 'block') {
           if (isHazard(tb)) { stop = `${tb.name} at the step — stopping`; break }
-          const r = await macroPlaceAt(Vec3, tread.x, tread.y, tread.z, ['andesite', 'cobblestone', 'dirt'], false)
-          if (!r.done) { stop = 'no step to stand on, nothing to place'; break }
+          const r = await macroPlaceAt(Vec3, tread.x, tread.y, tread.z, FILLER, false)
+          if (!r.done) { stop = 'no step to stand on: ' + (r.reason || 'nothing to place or nothing to place it against'); break }
           await equipPick()
         }
         if (!(await nudgeInto(feet, up > 0))) { stop = (up > 0 ? 'cannot climb' : 'cannot descend') + ': nudge stalled at ' + Math.floor(bot.entity.position.y); break }
@@ -4752,7 +5597,7 @@ app.get('/dig_stair', async (req, res) => {
         if (bot.inventory.emptySlotCount() === 0) { stop = 'inventory full'; break }
         const y = Math.floor(bot.entity.position.y)
         job.progress(`step ${s + 1}/${steps}, y=${y}, dug ${dug}`)
-        if (up > 0 && y >= 68) { stop = 'reached surface level'; break }
+        if (up > 0 && openSky()) { stop = 'reached open sky'; break }
       }
       const stopped = stop || 'steps done'
       emitEvent('mine', `dig_stair ${up > 0 ? 'up' : 'down'} done: climbed ${climbed}, dug ${dug}, y=${Math.floor(bot.entity.position.y)}, stopped=${stopped}`)
@@ -4929,6 +5774,107 @@ app.get('/safe_goto', async (req, res) => {
 // out, and reports — the LOOK. WITH slot=0|1|2 it commits that offer (consumes 1-3 lapis and
 // 1-3 of MY levels; needs my level ≥ the shown cost). Lapis must be in my pockets — the table
 // window keeps nothing between opens. (Forged 07-20, the day the body learned to enchant.)
+const VILLAGER_JOBS = ['none', 'armorer', 'butcher', 'cartographer', 'cleric', 'farmer', 'fisherman', 'fletcher', 'leatherworker', 'librarian', 'mason', 'nitwit', 'shepherd', 'toolsmith', 'weaponsmith']
+const HEARING = 16
+function inView (e) {
+  const eye = bot.entity.position.offset(0, 1.62, 0)
+  return [0.2, 0.9, 1.7].some(h => losClear(eye, e.position.offset(0, h, 0)))
+}
+function villagersNear (radius) {
+  const here = bot.entity.position
+  return Object.values(bot.entities)
+    .filter(e => ['villager', 'wandering_trader'].includes(e.name) && e.position.distanceTo(here) <= radius && (inView(e) || (e.position.distanceTo(here) < 6 && visiblePart(e, 7))))
+    .sort((a, b) => a.position.distanceTo(here) - b.position.distanceTo(here))
+}
+function describeVillager (e) {
+  const data = Object.values(e.metadata || {}).find(m => m && typeof m === 'object' && 'villagerProfession' in m) || {}
+  return { id: e.id, name: e.name, job: VILLAGER_JOBS[data.villagerProfession] || data.villagerProfession, level: data.level, pos: round(e.position), dist: Math.round(e.position.distanceTo(bot.entity.position) * 10) / 10 }
+}
+app.get('/villagers', (req, res) => {
+  if (!ready) return err(res, new Error('not ready'))
+  ok(res, { villagers: villagersNear(parseFloat(req.query.radius) || 48).map(describeVillager) })
+})
+function readTradeItem (raw) {
+  if (!raw) return null
+  const count = raw.itemCount ?? raw.count
+  const id = raw.itemId ?? raw.id
+  if (!count || id == null) return null
+  const stored = (raw.components || []).find(c => ['stored_enchantments', 'enchantments'].includes(c.type))
+  const list = stored ? (Array.isArray(stored.data) ? stored.data : stored.data.enchantments) : []
+  const enchants = list.map(e => `${(bot.registry.enchantments[e.id] || {}).name || e.id} ${e.level}`)
+  return { name: (bot.registry.items[id] || {}).name || `#${id}`, count, ...(enchants.length ? { enchants } : {}) }
+}
+async function openTrades (id) {
+  const villager = id ? bot.entities[parseInt(id)] : villagersNear(16)[0]
+  if (!villager) throw new Error('no such villager near me')
+  if (villager.position.distanceTo(bot.entity.position) > 2.8) {
+    await bot.pathfinder.goto(new goals.GoalNear(villager.position.x, villager.position.y, villager.position.z, 2))
+  }
+  await bot.lookAt(villager.position.offset(0, 1.5, 0), true)
+  const listed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { bot._client.removeListener('trade_list', got); reject(new Error('the villager shook its head: no trades')) }, 5000)
+    const got = (packet) => { clearTimeout(timer); resolve(packet) }
+    bot._client.once('trade_list', got)
+  })
+  listed.catch(() => {})
+  const window = await bot.openEntity(villager)
+  const packet = await listed
+  const trades = packet.trades.map((t, index) => {
+    const wants = readTradeItem(t.inputItem1)
+    const demand = Math.max(0, Math.floor(wants.count * (t.demand || 0) * (t.priceMultiplier || 0)))
+    wants.count = Math.max(1, wants.count + demand + (t.specialPrice || 0))
+    const left = t.tradeDisabled ? 0 : t.maximumNbTradeUses - t.nbTradeUses
+    return { index, wants, also: readTradeItem(t.inputItem2) || undefined, gives: readTradeItem(t.outputItem), left }
+  })
+  return { window, trades, villager }
+}
+app.get('/trades', async (req, res) => {
+  let shop
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    shop = await openTrades(req.query.id)
+    ok(res, { ...describeVillager(shop.villager), trades: shop.trades })
+  } catch (e) { err(res, e) } finally { if (shop) shop.window.close(); else if (bot.currentWindow) bot.closeWindow(bot.currentWindow) }
+})
+app.get('/trade', async (req, res) => {
+  let shop
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    shop = await openTrades(req.query.id)
+    const offer = shop.trades[parseInt(req.query.index)]
+    if (!offer) throw new Error(`no trade ${req.query.index}`)
+    if (!offer.left) throw new Error('sold out until they work again')
+    const held = (name) => shop.window.slots.slice(3).filter(i => i && i.name === name).reduce((n, i) => n + i.count, 0)
+    const times = Math.min(parseInt(req.query.times) || 1, offer.left)
+    const before = held(offer.gives.name)
+    const paid = () => shop.window.slots.slice(0, 2).filter(Boolean).reduce((n, i) => n + (i.name === offer.wants.name ? i.count : 0), held(offer.wants.name))
+    const until = async (test) => { for (let i = 0; i < 40 && !test(); i++) await bot.waitForTicks(1); return test() }
+    const press = (slot, mode) => bareClick(shop.window.id, slot, mode)
+    let done = 0
+    while (done < times) {
+      const stock = paid()
+      if (stock < offer.wants.count) break
+      bot._client.write('select_trade', { slot: offer.index })
+      if (!await until(() => shop.window.slots[2])) break
+      const batch = Math.floor((shop.window.slots[0]?.count || 0) / offer.wants.count)
+      const wholeStack = !offer.also && batch > 1 && batch <= times - done
+      if (wholeStack) press(2, 1)
+      else {
+        const result = shop.window.slots[2]
+        const pile = shop.window.slots.findIndex((i, slot) => slot > 2 && i && i.type === result.type && i.stackSize > 1 && i.count + result.count <= i.stackSize)
+        const target = pile > 2 ? pile : shop.window.firstEmptyInventorySlot()
+        if (target == null) throw new Error('no room in my bag')
+        press(2, 0)
+        press(target, 0)
+      }
+      if (!await until(() => paid() < stock)) break
+      done += Math.round((stock - paid()) / offer.wants.count)
+      await bot.waitForTicks(2)
+    }
+    ok(res, { traded: done, wants: offer.wants, also: offer.also, gives: offer.gives, got: held(offer.gives.name) - before })
+  } catch (e) { err(res, e) } finally { if (shop) shop.window.close(); else if (bot.currentWindow) bot.closeWindow(bot.currentWindow); await recount() }
+})
+
 app.get('/enchant', async (req, res) => {
   try {
     if (!ready) return err(res, new Error('not ready'))
@@ -4938,7 +5884,7 @@ app.get('/enchant', async (req, res) => {
     const tb = bot.findBlock({ matching: resolveBlockIds('enchanting_table'), maxDistance: 16 })
     if (!tb) return err(res, new Error('no enchanting table within 16'))
     await bot.pathfinder.goto(new goals.GoalNear(tb.position.x, tb.position.y, tb.position.z, 2))
-    const item = bot.inventory.items().find(i => i.name === itemName)
+    const item = bot.inventory.items().find(i => i.name === itemName && !i.enchants.length)
     if (!item) return err(res, new Error(`no ${itemName} in pockets`))
     const lapis = bot.inventory.items().find(i => i.name === 'lapis_lazuli')
     if (!lapis) return err(res, new Error('no lapis_lazuli in pockets — the table burns 1-3 per enchant'))
@@ -4948,7 +5894,7 @@ app.get('/enchant', async (req, res) => {
     try {
       // find both WITHIN the open window — slot ids remap once a window opens, so the
       // bot.inventory handles located above would point moveSlotItem at the wrong cells
-      const wItem = table.slots.find(s => s && s.name === itemName && s.slot >= 2)
+      const wItem = table.slots.find(s => s && s.name === itemName && s.slot >= 2 && !s.enchants.length)
       const wLapis = table.slots.find(s => s && s.name === 'lapis_lazuli' && s.slot >= 2)
       if (!wItem) throw new Error(`${itemName} not visible in the table window`)
       if (!wLapis) throw new Error('lapis not visible in the table window')
@@ -4999,6 +5945,55 @@ app.get('/enchant', async (req, res) => {
 // levels (the anvil's rename fee) and wears the anvil a step; name caps at 35 chars. The
 // mineflayer plugin streams the name a character at a time like a vanilla client typing.
 // (Forged 07-21, the day the blades got names — Occam was first.)
+app.get('/anvil', async (req, res) => {
+  let anvil
+  let price = null
+  const readPrice = (packet) => { if (packet.property === 0) price = packet.value }
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    const { item: first, with: second } = req.query
+    const count = parseInt(req.query.count) || 1
+    if (!first || !second) return err(res, new Error('item and with required'))
+    const ids = ['anvil', 'chipped_anvil', 'damaged_anvil'].flatMap(n => resolveBlockIds(n))
+    const block = bot.findBlock({ matching: ids, maxDistance: 16 })
+    if (!block) return err(res, new Error('no anvil within 16'))
+    await bot.pathfinder.goto(new goals.GoalNear(block.position.x, block.position.y, block.position.z, 2))
+    bot._client.on('craft_progress_bar', readPrice)
+    anvil = await bot.openBlock(block)
+    const pick = (name, enchanted) => anvil.slots.findIndex((i, slot) => slot > 2 && i && i.name === name && (!enchanted || i.enchants.length))
+    const from = Math.max(pick(first, true), -1) > 2 ? pick(first, true) : pick(first)
+    if (from < 3) throw new Error(`no ${first} in my bag`)
+    await bot.clickWindow(from, 0, 0)
+    await bot.clickWindow(0, 0, 0)
+    const material = pick(second)
+    if (material < 3) throw new Error(`no ${second} in my bag`)
+    const stack = anvil.slots[material].count
+    if (stack < count) throw new Error(`only ${stack} ${second}`)
+    await bot.clickWindow(material, 0, 0)
+    for (let n = 0; n < count; n++) await bot.clickWindow(1, 1, 0)
+    if (stack > count) await bot.clickWindow(material, 0, 0)
+    bot._client.write('name_item', { name: '' })
+    await bot.waitForTicks(10)
+    const result = anvil.slots[2]
+    const offer = result && { name: result.name, enchants: result.enchants.map(e => `${e.name} ${e.lvl}`), durability: result.maxDurability ? result.maxDurability - (result.durabilityUsed || 0) : undefined }
+    if (!result) throw new Error('the anvil makes nothing of that')
+    if (req.query.dry) return ok(res, { offer, price, myLevel: bot.experience.level })
+    if (price > bot.experience.level) throw new Error(`costs ${price} levels, I have ${bot.experience.level}`)
+    const free = anvil.firstEmptyInventorySlot()
+    if (free == null) throw new Error('no room in my bag')
+    await bot.clickWindow(2, 0, 0)
+    await bot.clickWindow(free, 0, 0)
+    await bot.waitForTicks(6)
+    ok(res, { made: offer, price, myLevel: bot.experience.level })
+  } catch (e) { err(res, e) } finally {
+    bot._client.removeListener('craft_progress_bar', readPrice)
+    if (anvil) {
+      for (const slot of [0, 1]) if (anvil.slots[slot]) try { await bot.putAway(slot) } catch (e) {}
+      try { anvil.close() } catch (e) {}
+    }
+  }
+})
+
 app.get('/rename', async (req, res) => {
   try {
     if (!ready) return err(res, new Error('not ready'))
@@ -5025,6 +6020,80 @@ app.get('/rename', async (req, res) => {
 
 // GET /smelt?item=&fuel=&count= : walk to the nearest furnace, load fuel + input, wait for
 // the smelt to finish (polls the output slot, bounded), collect the result. 1 coal smelts 8.
+app.get('/furnace', async (req, res) => {
+  let furnace
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    const block = bot.findBlock({ matching: ['furnace', 'blast_furnace', 'smoker'].flatMap(n => resolveBlockIds(n)), maxDistance: 8 })
+    if (!block) return err(res, new Error('no furnace within 8'))
+    await bot.pathfinder.goto(new goals.GoalNear(block.position.x, block.position.y, block.position.z, 2))
+    furnace = await bot.openFurnace(block)
+    const brief = (i) => i ? { name: i.name, count: i.count } : null
+    const took = furnace.outputItem() ? brief(await furnace.takeOutput()) : null
+    for (const [name, put, kind] of [[req.query.fuel, 'putFuel', 'fuel'], [req.query.item, 'putInput', 'item']]) {
+      if (!name) continue
+      const stack = furnace.slots.slice(3).find(i => i && i.name === name)
+      if (!stack) throw new Error(`no ${name} for ${kind}`)
+      await furnace[put](stack.type, null, Math.min(stack.count, parseInt(req.query.count) || stack.count))
+    }
+    ok(res, { took, input: brief(furnace.inputItem()), fuel: brief(furnace.fuelItem()) })
+  } catch (e) { err(res, e) } finally { if (furnace) furnace.close() }
+})
+
+app.get('/brew', async (req, res) => {
+  let stand
+  const gauge = {}
+  const onGauge = p => { gauge[p.property] = p.value }
+  bot._client.on('craft_progress_bar', onGauge)
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    const block = bot.findBlock({ matching: resolveBlockIds('brewing_stand'), maxDistance: 16 })
+    if (!block) return err(res, new Error('no brewing stand within 16'))
+    if (bot.entity.position.distanceTo(block.position) > 3.5) await bot.pathfinder.goto(new goals.GoalNear(block.position.x, block.position.y, block.position.z, 2))
+    stand = await bot.openBlock(block)
+    await bot.waitForTicks(4)
+    const contents = () => ['bottle', 'bottle', 'bottle', 'ingredient', 'fuel'].map((role, slot) => stand.slots[slot] ? `${role} ${slot}: ${stand.slots[slot].name} x${stand.slots[slot].count}` : null).filter(Boolean)
+    const put = async (name, slot, count) => {
+      const from = stand.slots.findIndex((i, n) => n > 4 && i && i.name === name)
+      if (from < 0) throw new Error(`no ${name} in my bag`)
+      await bot.clickWindow(from, 0, 0)
+      for (let n = 0; n < count; n++) await bot.clickWindow(slot, 1, 0)
+      if (stand.selectedItem) await bot.clickWindow(from, 0, 0)
+    }
+    if (req.query.take) for (const slot of [0, 1, 2]) if (stand.slots[slot]) await bot.putAway(slot)
+    if (req.query.fuel) await put('blaze_powder', 4, 1)
+    if (req.query.bottles) for (let slot = 0; slot < Math.min(3, parseInt(req.query.count) || 1); slot++) if (!stand.slots[slot]) await put(req.query.bottles, slot, 1)
+    if (req.query.ingredient) await put(req.query.ingredient, 3, 1)
+    await bot.waitForTicks(6)
+    if (req.query.ingredient && !gauge[1] && !(gauge[0] > 0)) {
+      await put('blaze_powder', 4, 1)
+      await bot.waitForTicks(6)
+    }
+    ok(res, { contents: contents(), brewing: gauge[0] > 0, fuelLeft: gauge[1] || 0 })
+  } catch (e) { err(res, e) } finally { bot._client.off('craft_progress_bar', onGauge); if (stand) stand.close() }
+})
+
+app.get('/throw', async (req, res) => {
+  try {
+    if (!ready) return err(res, new Error('not ready'))
+    const item = bot.inventory.items().find(i => i.name === req.query.item)
+    if (!item) return err(res, new Error(`no ${req.query.item} in my bag`))
+    const target = Object.values(bot.entities).filter(e => e.name === req.query.at).sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+    if (!target) return err(res, new Error(`no ${req.query.at} around`))
+    await bot.equip(item, 'hand')
+    const away = target.position.distanceTo(bot.entity.position)
+    await bot.lookAt(target.position.offset(0, 0.4 + away * away * 0.03, 0), true)
+    await bot.waitForTicks(2)
+    bot.activateItem()
+    ok(res, { threw: item.name, at: req.query.at, away: Math.round(away * 10) / 10 })
+  } catch (e) { err(res, e) }
+})
+
+app.get('/spare', (req, res) => {
+  if (req.query.name) SPARED[req.query.on === '0' ? 'delete' : 'add'](req.query.name)
+  ok(res, { spared: [...SPARED] })
+})
+
 app.get('/smelt', async (req, res) => {
   try {
     if (!ready) return err(res, new Error('not ready'))
@@ -5058,7 +6127,7 @@ app.get('/smelt', async (req, res) => {
         if (!fuelItem) throw new Error(`no ${fuelName} for fuel`)
         // items-per-fuel: coal-family burns 8, wood-family 1.5 — the old flat /8 starved
         // plank-fueled burns (2 planks for 9 logs = 3 smelted, silent stall)
-        const per = /coal/.test(fuelName) ? 8 : /planks|log|_wood|bamboo|stick/.test(fuelName) ? 1.5 : 8
+        const per = /coal/.test(fuelName) ? 8 : fuelName === 'stick' ? 0.5 : /planks|log|_wood|bamboo/.test(fuelName) ? 1.5 : 8
         const fuelNeeded = Math.min(fuelItem.count, Math.max(1, Math.ceil(smeltCount / per)))
         await furnace.putFuel(fuelItem.type, null, fuelNeeded)
       }

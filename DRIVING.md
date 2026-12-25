@@ -163,6 +163,40 @@ The long-form companion — worked examples, techniques, and the field stories b
 | `/reflexes`  | `name on`                           | List/toggle the reflex layer (combat, unstuck, current_watch, narrator, trek). |
 | `/stance`    | `set`                               | Combat posture the reflex fights by: **guard** (default — melee closers, bow standoffs), **skirmish** (bow-first fire support, flee only blast radius), **vanguard** (chase + melee, room-clearing), **sentinel** (fight only what hits me). Get with no args. |
 
+### Verbs this fork adds
+
+Call them through `./body.sh <verb> key=value ...`.
+
+| Endpoint     | Params                              | Does |
+|--------------|-------------------------------------|------|
+| `/vista`     | `around radius step count ore`      | **The wide look.** Sweeps the half circle ahead (`around=1`: all of it) out to `radius` ≤144 and lists what the rays hit: `ores` (blocks matching the `ore` regex) and `floors` you could stand on. Turns, never x-rays. |
+| `/ahead`     | `radius`                            | Landmarks and mobs in front of you, counted, nearest first. |
+| `/fence`     | `name seconds floor item`           | ⚔️ Sword fight that steps in for the charged hit and back out. `name` takes a comma list; stops at `floor` HP. No players, no creepers. |
+| `/throw`     | `item at`                           | Throw a splash potion or snowball at the nearest `at` (a mob name). |
+| `/spare`     | `name on`                           | Mobs the combat reflex leaves alone. |
+| `/walk`      | `x z seconds jump`                  | Straight walk with no pathfinder. |
+| `/travel`    | `x z range seconds`                 | Long overland trip; says why it stopped. |
+| `/swim`      | `x y z range seconds` or `up=1`     | Swim, minding breath; `up=1` surfaces. |
+| `/sail`      | `x z seconds` or `off=1`            | Place a boat and row; `off=1` gets out and takes the boat along. |
+| `/farm`      | `seconds`                           | **Job.** Stand still at a mob farm and swing the sword at whatever drops into reach. |
+| `/sleep` `/wake` | —                               | Bed in, bed out. |
+| `/slots`     | `x y z take put slot count from`    | A container slot by slot; `take=0,1` or `put=<item> slot=N`. |
+| `/furnace`   | `item fuel count`                   | Load a furnace and walk away. Call it again to take what is done. |
+| `/brew`      | `ingredient bottles count fuel take`| Work a brewing stand. `brewing: false` in the reply means nothing started. |
+| `/anvil`     | `item with count dry`               | Combine or repair. `dry=1` only shows the level cost. |
+| `/beacon`    | `item primary secondary x y z`      | Feed and set a beacon. |
+| `/villagers` | `radius`                            | Villagers around you, with ids and jobs. |
+| `/trades` `/trade` | `id` / `id index times`       | Read a villager's offers, then buy. |
+| `/unequip`   | `slot`                              | Take off `head`, `torso`, `legs`, `feet` or `off-hand`. |
+| `/recount`   | —                                   | Resync the bag when counts look wrong. |
+
+Older verbs gained: `withdraw`/`deposit` take `x y z` of the chest, `digat` takes `silk=1` or
+`ench=fortune`, `toss` takes `slot`, `goto` takes `seconds`, `dig_tunnel` bridges gaps instead of stopping
+and sneaks along open edges.
+
+Reflexes gained: `bail` (types `HOME_COMMAND` from `.env` at low health; off while that is empty),
+`creeper` (sword plus shield) and `eat`. Toggle them with `/reflexes`.
+
 ### 👁️ Seeing — perceive the world
 | Endpoint    | Params            | Gives |
 |-------------|-------------------|-------|
