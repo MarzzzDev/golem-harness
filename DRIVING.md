@@ -178,7 +178,7 @@ Call them through `./body.sh <verb> key=value ...`.
 | `/travel`    | `x z range seconds`                 | Long overland trip; says why it stopped. |
 | `/swim`      | `x y z range seconds` or `up=1`     | Swim, minding breath; `up=1` surfaces. |
 | `/sail`      | `x z seconds` or `off=1`            | Place a boat and row; `off=1` gets out and takes the boat along. |
-| `/harvest`   | `radius seconds`                    | Reap every ripe crop around you, replant each one, pick up the drops. |
+| `/harvest`   | `radius seconds meal`               | Reap every ripe crop around you, replant each one, pick up the drops. `meal=64` then spends up to that much bone meal ripening the rest. |
 | `/farm`      | `seconds name`                      | **Job.** Stand still and swing the sword at whatever hostile comes into reach, plus the mobs in `name` (piglins do not count as hostile by themselves). |
 | `/sleep` `/wake` | —                               | Bed in, bed out. |
 | `/slots`     | `x y z take put slot count from`    | A container slot by slot; `take=0,1` or `put=<item> slot=N`. |

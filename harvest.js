@@ -9,23 +9,47 @@ const CROPS = {
   nether_wart: { ripe: 3, seed: 'nether_wart' }
 }
 const REACH = 3.8
+const MEALS_PER_CROP = 8
+const CLEAN_UP_MS = 12000
 
 module.exports = (app, bot, { ok, err, claimLane, releaseLane }) => {
   const isRipe = block => CROPS[block.name] && Number(block.getProperties().age) === CROPS[block.name].ripe
   const away = at => bot.entity.position.distanceTo(at.offset(0.5, 0, 0.5))
   const nearest = spots => spots.sort((a, b) => away(a) - away(b))[0]
   const ripeCrops = radius => bot.findBlocks({ matching: isRipe, maxDistance: radius, count: 512 })
+  const growing = block => CROPS[block.name] && block.name !== 'nether_wart' && !isRipe(block)
+  const youngCrops = radius => bot.findBlocks({ matching: growing, maxDistance: radius, count: 512 })
 
   async function walkTo (at, range) {
     await bot.pathfinder.goto(new goals.GoalNear(at.x, at.y, at.z, range)).catch(() => {})
   }
 
   async function replant (at, seed) {
-    const stock = bot.inventory.items().find(i => i.name === seed)
-    if (!stock) return false
-    if (bot.heldItem?.name !== seed) await bot.equip(stock, 'hand')
+    if (!await hold(seed)) return false
+    await bot.lookAt(at.offset(0.5, 0, 0.5), true)
     await bot.placeBlock(bot.blockAt(at.offset(0, -1, 0)), new Vec3(0, 1, 0)).catch(() => {})
     return bot.blockAt(at)?.name !== 'air'
+  }
+
+  async function feed (at) {
+    let used = 0
+    while (used < MEALS_PER_CROP && growing(bot.blockAt(at))) {
+      if (!await hold('bone_meal')) break
+      await bot.lookAt(at.offset(0.5, 0.5, 0.5), true)
+      await bot.activateBlock(bot.blockAt(at), new Vec3(0, 1, 0))
+      await bot.waitForTicks(2)
+      used++
+    }
+    return used
+  }
+
+  async function hold (name) {
+    while (true) {
+      const item = bot.inventory.items().find(i => i.name === name)
+      if (!item) return false
+      if (await bot.equip(item, 'hand').then(() => true, () => false)) return true
+      await bot.waitForTicks(20)
+    }
   }
 
   async function pickUp (radius, until) {
@@ -63,16 +87,31 @@ module.exports = (app, bot, { ok, err, claimLane, releaseLane }) => {
     const radius = Math.min(24, parseFloat(req.query.radius || '10'))
     const until = Date.now() + 1000 * Math.min(100, parseFloat(req.query.seconds || '60'))
     const skipped = new Set()
+    const reachable = spots => spots.filter(p => !skipped.has(`${p}`))
+    let meal = parseInt(req.query.meal || '0')
     let cut = 0
     let sown = 0
+    let fed = 0
+    let feeding = false
     claimLane('harvest', until - Date.now())
     try {
-      while (Date.now() < until) {
-        const at = nearest(ripeCrops(radius).filter(p => !skipped.has(`${p}`)))
+      while (Date.now() < until - CLEAN_UP_MS) {
+        const young = meal > 0 ? reachable(youngCrops(radius)) : []
+        const ripe = reachable(ripeCrops(radius))
+        if (!(feeding ? young : ripe).some(p => away(p) <= REACH)) feeding = !feeding && young.length > 0
+        const at = nearest(feeding ? young : ripe) || nearest(young)
         if (!at) break
         if (away(at) > REACH) await walkTo(at, 2)
         if (away(at) > REACH + 0.7) {
           skipped.add(`${at}`)
+          continue
+        }
+        if (growing(bot.blockAt(at))) {
+          const used = await feed(at)
+          if (!used) break
+          fed += used
+          meal -= used
+          if (growing(bot.blockAt(at))) skipped.add(`${at}`)
           continue
         }
         const { seed } = CROPS[bot.blockAt(at).name]
@@ -82,7 +121,7 @@ module.exports = (app, bot, { ok, err, claimLane, releaseLane }) => {
       }
       await pickUp(radius, until)
       sown += await fillBare(radius, until)
-      ok(res, { cut, sown, outOfReach: skipped.size, stillRipe: ripeCrops(radius).length })
+      ok(res, { cut, sown, fed, outOfReach: skipped.size, stillRipe: ripeCrops(radius).length })
     } catch (e) {
       err(res, e)
     } finally {
