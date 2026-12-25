@@ -5606,7 +5606,7 @@ app.get('/dig_tunnel', async (req, res) => {
         for (const p of seal ? [] : [ahead.offset(dx, 0, dz), aheadHead.offset(dx, 0, dz), aheadFloor, aheadHead.offset(0, 1, 0)]) {
           const hb = bot.blockAt(p); if (isHazard(hb)) { stop = `${hb.name} ahead — stopping short of it`; break }
         }
-        if (seal) stop = await sealLeaks([aheadHead, ahead])
+        if (seal) stop = await sealLeaks([aheadFloor, aheadHead, ahead])
         if (seal && bot.health < BAIL_HEALTH + 4) stop = 'hurt while sealing'
         if (stop) break
         await equipPick()
@@ -5623,7 +5623,7 @@ app.get('/dig_tunnel', async (req, res) => {
           try { await bot.dig(b); dug++ } catch (e) { stop = 'dig failed: ' + e.message.slice(0, 30); break }
         }
         const leaky = [ahead, aheadHead].flatMap(p => [...perp, [dx, dz]].map(([ox, oz]) => p.offset(ox, 0, oz)))
-        if (!stop) stop = await sealLeaks([...leaky, aheadHead.offset(0, 1, 0)])
+        if (!stop) stop = await sealLeaks([aheadFloor, ...leaky, aheadHead.offset(0, 1, 0)])
         if (stop) break
         const under = base.offset(0, -1, 0)
         if (bot.blockAt(under)?.boundingBox !== 'block') await macroPlaceAt(Vec3, under.x, under.y, under.z, FILLER, false)
